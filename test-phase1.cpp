@@ -24,6 +24,7 @@ struct IOLock { bool held=false; };
 static IOLock *IOLockAlloc() { return new IOLock; }
 static void IOLockFree(IOLock *p) { assert(!p->held); delete p; }
 static void IOLockLock(IOLock *p) { assert(!p->held); p->held=true; }
+static bool IOLockTryLock(IOLock *p) { if(p->held)return false; IOLockLock(p);return true; }
 static void IOLockUnlock(IOLock *p) { assert(p->held); p->held=false; }
 static void IOSleep(int) {}
 struct Call { void (*fn)(void *,void *); void *arg; };
@@ -86,8 +87,18 @@ int main() {
     assert(output.present(f)); drain(); assert(last==0xffff0000);
     f.format=NV_IOP_FMT_RGHA; f.pitch*=2; src[2*((h-1)*p+w-1)]=0x3c000000;
     assert(output.present(f)); drain(); assert(last==0xff00ff00 && guards==1);
+    const unsigned long long *pages=nullptr; unsigned count=0;
+    assert(!output.acquire(w,h,0,&pages,&count));
+    assert(output.acquire(w,h,w*4,&pages,&count) && count==3600 && pages[3599]==3600*4096ull);
+    assert(!output.acquire(w,h,w*4,&pages,&count));
+    output.tick(); drain(); assert(flushes==4 && !output.present(f));
+    assert(output.completeDma(false,false) && !queued);
+    assert(output.acquire(w,h,w*4,&pages,&count));
+    assert(output.completeDma(true,false) && queued);
+    assert(!output.acquire(w,h,w*4,&pages,&count));
+    drain(); assert(flushes==5);
     fail=true; assert(output.present(f)); drain(); output.tick(); drain();
-    assert(!output.present(f) && transfers==5 && flushes==4);
+    assert(!output.present(f) && transfers==6 && flushes==5);
     output.stop(); assert(!output.present(f));
     puts("PASS: 1440p stride/guards, formats, routing, latest frame, idle, transfer failure and stop");
 }

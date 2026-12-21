@@ -1,9 +1,9 @@
 diff --git a/src/NMScanout.hpp b/src/NMScanout.hpp
 new file mode 100644
-index 0000000..695ab89
+index 0000000..b8bbe66
 --- /dev/null
 +++ b/src/NMScanout.hpp
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,180 @@
 +// Single worker owns the virtqueue. Producer writes only the CPU aperture.
 +#pragma once
 +#ifndef NMV_HOST_TEST
@@ -20,7 +20,9 @@ index 0000000..695ab89
 +    unsigned width = 0, height = 0, bytes = 0;
 +    unsigned long long produced = 0, shown = 0, transfers = 0;
 +    unsigned long long gpuFlushes = 0;
-+    bool failed = false;
++    bool failed = false, writing = false, quarantined = false;
++    unsigned long long captured = 0;
++    unsigned long long pages[3600] = {}; // 2560*1440*4 / 4096
 +    uint64_t snapshotUs = 0, transferUs = 0, flushUs = 0;
 +    static uint64_t us() {
 +#ifdef NMV_HOST_TEST
@@ -51,7 +53,7 @@ index 0000000..695ab89
 +    static void flush(thread_call_param_t arg, thread_call_param_t) {
 +        auto *s = static_cast<NMScanout *>(arg);
 +        IOLockLock(s->lock);
-+        if (s->failed) { IOLockUnlock(s->lock); return; }
++        if (s->failed || s->writing) { IOLockUnlock(s->lock); return; }
 +        const auto seq = s->produced;
 +        // Mirror software drawing before the first GPU frame. Once the pipe runs,
 +        // only transfer new frames. If QEMU falls behind, snapshot the latest one.
@@ -62,6 +64,7 @@ index 0000000..695ab89
 +        // QEMU reads backing until TRANSFER completes. FLUSH uses the host resource.
 +        bool sent=s->device.transferToHost(1, s->width, s->height);
 +        if (!sent) s->failed = true;
++        else s->captured=seq;
 +        IOLockUnlock(s->lock);
 +        const uint64_t sentAt=us();
 +        if (!sent || !s->device.flushResource(1, s->width, s->height)) {
@@ -104,9 +107,36 @@ index 0000000..695ab89
 +        backing = alloc(bytes);
 +        work = thread_call_allocate_with_options(flush, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
 +        if (!lock || !screen || !backing || !work) return false;
++        const auto addr=backing->getPhysicalSegment(0,nullptr,kIOMemoryMapperNone);
++        if (!addr || (addr&4095) || (bytes&4095) || bytes/4096>sizeof(pages)/sizeof(pages[0])) return false;
++        for (unsigned i=0;i<bytes/4096;i++) pages[i]=addr+4096ull*i;
 +        return device.init(pci) && device.getNumScanouts() &&
 +            device.createResource2D(1, VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM, w, h) &&
 +            device.attachBacking(1, backing, bytes) && device.setScanout(0, 1, w, h);
++    }
++    // The producer borrows the prepared page list only for one synchronous CE job.
++    bool acquire(unsigned w,unsigned h,unsigned pitch,const unsigned long long **out,unsigned *count) {
++        if (!lock || w!=width || h!=height || pitch!=width*4 || !out || !count) return false;
++        if (!IOLockTryLock(lock)) return false;
++        bool ok=work && backing && !failed && !writing && produced==captured;
++        if (ok) {
++            writing=true;
++            *out=pages;
++            *count=bytes/4096;
++        }
++        IOLockUnlock(lock);
++        return ok;
++    }
++    bool completeDma(bool presentFrame,bool timedOut) {
++        if (!lock) return false;
++        IOLockLock(lock);
++        if (!writing) { IOLockUnlock(lock); return false; }
++        writing=false;
++        if (timedOut) { failed=true; quarantined=true; }
++        bool ok=work && !failed;
++        if (ok && presentFrame) { ++produced; thread_call_enter(work); }
++        IOLockUnlock(lock);
++        return ok;
 +    }
 +    void tick() { if (work) thread_call_enter(work); }
 +    void stop() {
@@ -114,6 +144,7 @@ index 0000000..695ab89
 +        if (lock) IOLockLock(lock);
 +        thread_call_t old = work;
 +        work = nullptr;
++        while (lock && writing) { IOLockUnlock(lock); IOSleep(1); IOLockLock(lock); }
 +        if (lock) IOLockUnlock(lock);
 +        if (old) {
 +            thread_call_cancel(old);
@@ -121,7 +152,9 @@ index 0000000..695ab89
 +        }
 +        device.free();
 +        if (lock) IOLockLock(lock);
-+        if (backing) { backing->complete(); backing->release(); backing = nullptr; }
++        // On CE timeout the GPU might still write, so never recycle those pages.
++        if (backing && !quarantined) { backing->complete(); backing->release(); }
++        backing=nullptr;
 +        if (lock) IOLockUnlock(lock);
 +    }
 +    ~NMScanout() {
@@ -136,7 +169,7 @@ index 0000000..695ab89
 +        IOLockLock(lock);
 +        // The console aperture is writable by software, even after a GPU submit.
 +        auto *pending = backing ? static_cast<unsigned *>(backing->getBytesNoCopy()) : nullptr;
-+        bool ok = !failed && work && backing && pending;
++        bool ok = !failed && !writing && work && backing && pending;
 +        if (ok && frame.pixels && frame.width==width && frame.height==height &&
 +            frame.pitch==width*4 && frame.format==NV_IOP_FMT_BGRA)
 +            memcpy(pending,const_cast<const unsigned *>(frame.pixels),bytes);
