@@ -19,14 +19,23 @@ def read_frame_counts():
         raise SystemExit("The panel rejected at least one frame. Check the kernel log.")
     ok = int(subprocess.check_output(["sysctl", "-n", "debug.nmhybrid_frames"]))
     iop = int(subprocess.check_output(["sysctl", "-n", "debug.nvaccel_iop_ok_h4"]))
-    return time.monotonic(), ok, flushed, panel["NMVirtioSequence"], iop
+    stats = {}
+    for stage in ("swap", "wait", "ce", "present", "drop"):
+        result = subprocess.run(["sysctl", "-n", "debug.nmvio_" + stage],
+                                capture_output=True, text=True)
+        if result.returncode == 0:
+            stats[stage] = int(result.stdout)
+    for stage in ("SnapshotUs", "TransferUs", "FlushUs"):
+        if "NMVirtio" + stage in panel:
+            stats[stage] = int(panel["NMVirtio" + stage])
+    return time.monotonic(), ok, flushed, panel["NMVirtioSequence"], iop, stats
 
 
 if __name__ == "__main__":
-    start, copied, sent, seq, iop = read_frame_counts()
+    start, copied, sent, seq, iop, before = read_frame_counts()
     print("Keep the desktop in motion for 60 seconds...", flush=True)
     time.sleep(60)
-    end, copied2, sent2, seq2, iop2 = read_frame_counts()
+    end, copied2, sent2, seq2, iop2, after = read_frame_counts()
     elapsed = end - start
     if min(copied2 - copied, sent2 - sent, seq2 - seq, iop2 - iop) < 0:
         raise SystemExit("Counters reset. Discard sample.")
@@ -34,4 +43,19 @@ if __name__ == "__main__":
     print(f"Head 4 IOP transactions/s: {(iop2-iop)/elapsed:.2f}")
     print(f"VirtIO composed flushes/s (approx.): {(sent2-sent)/elapsed:.2f}")
     print(f"Coalesced frames between published samples: {(seq2-seq)-(sent2-sent)}")
+    if before.keys() != after.keys() or any(after[k] < v for k, v in before.items()):
+        raise SystemExit("Driver counters changed or reset. Discard sample.")
+    drops = after.get("drop", 0) - before.get("drop", 0)
+    if "drop" in after:
+        print(f"Skipped swaps (including empty companions): {drops}")
+    for key, value in before.items():
+        if key == "drop":
+            continue
+        count = sent2 - sent if key.endswith("Us") else copied2 - copied
+        if key == "swap":
+            count += drops
+        if count and (key.endswith("Us") or iop2 == iop):
+            unit = "flush" if key.endswith("Us") else "swap attempt" if key == "swap" else "accepted frame"
+            print(f"{key}: {(after[key]-value)/count/1000:.3f} ms per {unit}")
+    print("Swap includes wait, CE and present. Worker counters are asynchronous.")
     print("These counters do not measure browser FPS or prove hardware rendering.")

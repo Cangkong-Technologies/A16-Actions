@@ -394,7 +394,7 @@ index f1cb1d8..98a2858 100644
          IOAccelResource2 *src = nvAccelResHasContent(a2) ? a2
                                : nvAccelResHasContent(a1) ? a1 : nullptr;
 diff --git a/kexts/NVRM/accel/nvrm-accel.cpp b/kexts/NVRM/accel/nvrm-accel.cpp
-index 7e3ddbc..0b7cc6f 100644
+index 7e3ddbc..07bc7ae 100644
 --- a/kexts/NVRM/accel/nvrm-accel.cpp
 +++ b/kexts/NVRM/accel/nvrm-accel.cpp
 @@ -51,6 +51,7 @@ class NVAccel;
@@ -620,13 +620,10 @@ index 7e3ddbc..0b7cc6f 100644
          OSAddAtomic64(1, &gCntHyOwned);
      } else if (gNmHybrid >= NMH_COPY && !q.phys && !fb->metaCast("NVRMNVDAFramebuffer") && !dst30
          && (srcFmt == NV_IOP_FMT_BGRA || srcFmt == NV_IOP_FMT_L10R)) {
-@@ -1666,6 +1752,13 @@ static int nvaccelfb_sysctl SYSCTL_HANDLER_ARGS
+@@ -1666,6 +1752,10 @@ static int nvaccelfb_sysctl SYSCTL_HANDLER_ARGS
  SYSCTL_PROC(_debug, OID_AUTO, nvaccelfb, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
              NULL, 0, nvaccelfb_sysctl, "I",
              "register the NVIDIA framebuffer with the accelerator display machine (1 = found_framebuffer, 2 = family sweep)");
-+static int gVioForward = 0;
-+static SInt64 gVioPairs[4],gVioMirrors,gVioLinks[4];
-+SYSCTL_INT(_debug, OID_AUTO, nmvio_forward, CTLFLAG_RW | CTLFLAG_LOCKED, &gVioForward, 0, "Test matching internal swap buffers only: 1 first to second, 2 second to first");
 +static SInt64 gVio_swap, gVio_ce, gVio_present, gVio_wait, gVio_drop;
 +// Sequoia sends empty companion swaps. Neither argument is always valid.
 +static int gVioSource = 0;
@@ -634,19 +631,10 @@ index 7e3ddbc..0b7cc6f 100644
  #define NVACCEL_CNT(nm, var, desc) SYSCTL_QUAD(_debug, OID_AUTO, nm, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&var, desc)
  NVACCEL_CNT(nvaccel_vm_alloc,         gCntVmAlloc,        "NVVidMemory::allocPhysical successes");
  NVACCEL_CNT(nvaccel_vm_alloc_bytes,   gCntVmAllocBytes,   "bytes of VRAM granted to NVVidMemory");
-@@ -1721,6 +1814,20 @@ NVACCEL_CNT(nmhybrid_owned,        gCntHyOwned,        "hybrid: frames written i
+@@ -1721,6 +1811,11 @@ NVACCEL_CNT(nmhybrid_owned,        gCntHyOwned,        "hybrid: frames written i
  NVACCEL_CNT(nmhybrid_dma,          gCntHyDma,          "hybrid: frames the copy engine wrote straight into the panel driver's buffers");
  NVACCEL_CNT(nmhybrid_dma_timeouts, gCntHyDmaTimeout,   "hybrid: copy-engine frames that timed out (buffer quarantined)");
  NVACCEL_CNT(nmflat_held,            gCntFlatHeld,       "frames of one flat colour held back from the flip (nmflatskip)");
-+NVACCEL_CNT(nmvio_mirrors,gVioMirrors,"Matching surface copies");
-+NVACCEL_CNT(nmvio_pairs0,gVioPairs[0],"Swap Pairs 0");
-+NVACCEL_CNT(nmvio_pairs1,gVioPairs[1],"Swap Pairs 1");
-+NVACCEL_CNT(nmvio_pairs2,gVioPairs[2],"Swap Pairs 2");
-+NVACCEL_CNT(nmvio_pairs3,gVioPairs[3],"Swap Pairs 3");
-+NVACCEL_CNT(nmvio_links0,gVioLinks[0],"Swap Links 0");
-+NVACCEL_CNT(nmvio_links1,gVioLinks[1],"Swap Links 1");
-+NVACCEL_CNT(nmvio_links2,gVioLinks[2],"Swap Links 2");
-+NVACCEL_CNT(nmvio_links3,gVioLinks[3],"Swap Links 3");
 +NVACCEL_CNT(nmvio_swap, gVio_swap, "VirtIO swap cumulative us");
 +NVACCEL_CNT(nmvio_ce, gVio_ce, "VirtIO ce cumulative us");
 +NVACCEL_CNT(nmvio_present, gVio_present, "VirtIO present cumulative us");
@@ -655,20 +643,10 @@ index 7e3ddbc..0b7cc6f 100644
  NVACCEL_CNT(nmhybrid_frames,        gCntHyFrames,       "hybrid: frames presented by copy to another GPU's panel");
  NVACCEL_CNT(nmhybrid_words,         gCntHyWords,        "hybrid: pixels stored to the other GPU's scan-out");
  NVACCEL_CNT(nmhybrid_words_skipped, gCntHyWordsSkipped, "hybrid: pixels not stored because they had not changed");
-@@ -1910,6 +2017,22 @@ static void nvaccelInstallSysctl(void)
+@@ -1910,6 +2005,12 @@ static void nvaccelInstallSysctl(void)
      sysctl_register_oid(&sysctl__debug_nmflat_held);
      sysctl_register_oid(&sysctl__debug_nmhybrid_p2p); sysctl_register_oid(&sysctl__debug_nmhybrid_owned); sysctl_register_oid(&sysctl__debug_nmhybrid_dma); sysctl_register_oid(&sysctl__debug_nmhybrid_dma_timeouts);
      sysctl_register_oid(&sysctl__debug_nmhybrid);
-+    sysctl_register_oid(&sysctl__debug_nmvio_mirrors);
-+    sysctl_register_oid(&sysctl__debug_nmvio_forward);
-+    sysctl_register_oid(&sysctl__debug_nmvio_pairs0);
-+    sysctl_register_oid(&sysctl__debug_nmvio_pairs1);
-+    sysctl_register_oid(&sysctl__debug_nmvio_pairs2);
-+    sysctl_register_oid(&sysctl__debug_nmvio_pairs3);
-+    sysctl_register_oid(&sysctl__debug_nmvio_links0);
-+    sysctl_register_oid(&sysctl__debug_nmvio_links1);
-+    sysctl_register_oid(&sysctl__debug_nmvio_links2);
-+    sysctl_register_oid(&sysctl__debug_nmvio_links3);
 +    sysctl_register_oid(&sysctl__debug_nmvio_swap);
 +    sysctl_register_oid(&sysctl__debug_nmvio_ce);
 +    sysctl_register_oid(&sysctl__debug_nmvio_present);
@@ -678,7 +656,7 @@ index 7e3ddbc..0b7cc6f 100644
      sysctl_register_oid(&sysctl__debug_nmhybrid_frames);        sysctl_register_oid(&sysctl__debug_nmhybrid_words);
      sysctl_register_oid(&sysctl__debug_nmhybrid_words_skipped); sysctl_register_oid(&sysctl__debug_nmhybrid_flips);
      sysctl_register_oid(&sysctl__debug_nmhybrid_import_fail);
-@@ -1935,7 +2058,8 @@ static bool nvAccelRmHandles(NVAccel *owner, struct NVRMRmHandles *out)
+@@ -1935,7 +2036,8 @@ static bool nvAccelRmHandles(NVAccel *owner, struct NVRMRmHandles *out)
              ALOG("nvAccelRmHandles: no NVAccel instance yet -- too early"); }
          return false;
      }
@@ -688,7 +666,7 @@ index 7e3ddbc..0b7cc6f 100644
          if (nvRmHandlesLogged < 8) { nvRmHandlesLogged++;
              ALOG("nvAccelRmHandles: no framebuffer has published yet -- will retry"); }
          return false;
-@@ -1949,7 +2073,7 @@ static bool nvAccelRmHandles(NVAccel *owner, struct NVRMRmHandles *out)
+@@ -1949,7 +2051,7 @@ static bool nvAccelRmHandles(NVAccel *owner, struct NVRMRmHandles *out)
      struct NVRMRmHandles h;
      nvAccelZero(&h, sizeof h);
      h.version = NVRM_GPUVA_ABI_VERSION;
@@ -697,7 +675,7 @@ index 7e3ddbc..0b7cc6f 100644
      sym->release();
      if (r != kIOReturnSuccess || !h.kapiDevice) {
          if (nvRmHandlesLogged < 8) { nvRmHandlesLogged++;
-@@ -3185,7 +3309,7 @@ bool nvAccelResHasContent(IOAccelResource2 *res)
+@@ -3185,7 +3287,7 @@ bool nvAccelResHasContent(IOAccelResource2 *res)
      const unsigned w     = *(const volatile unsigned short *)(r + kNvResWidth);
      const unsigned h     = *(const volatile unsigned short *)(r + kNvResHeight);
      const unsigned pitch = *(const volatile unsigned int   *)(r + 0xb8);
@@ -706,7 +684,7 @@ index 7e3ddbc..0b7cc6f 100644
      const volatile unsigned int *px = (const volatile unsigned int *)vm->fKva;
      const unsigned ppr = pitch / 4;
      for (unsigned iy = 1; iy <= 4; iy++)
-@@ -3208,13 +3332,129 @@ void nvAccelSwapProbe(IOAccelResource2 *a1, IOAccelResource2 *a2)
+@@ -3208,13 +3310,100 @@ void nvAccelSwapProbe(IOAccelResource2 *a1, IOAccelResource2 *a2)
  static unsigned nvFlipWhy = 0;
  #define NVFLIPWHY(...) do { if (nvFlipWhy < 20) { nvFlipWhy++; ALOG(__VA_ARGS__); } } while (0)
  
@@ -719,7 +697,7 @@ index 7e3ddbc..0b7cc6f 100644
 +    absolutetime_to_nanoseconds(mach_absolute_time()-start,&ns);
 +    OSAddAtomic64(ns/1000,v);
 +}
-+static bool nvVirtualSwap(NVAccel *a, IOAccelResource2 *res, IOAccelResource2 *dst=nullptr) {
++static bool nvVirtualSwap(NVAccel *a, IOAccelResource2 *res) {
 +    if (!res) return false;
 +    auto *vm = nvres_vidmem(res);
 +    if (!vm || !vm->fRmHandle || vm->fScanout) return false;
@@ -766,22 +744,6 @@ index 7e3ddbc..0b7cc6f 100644
 +        vioTime(&gVio_ce,ct);
 +        if (st == 0) {
 +            ct=mach_absolute_time();
-+            // Experimental copy-forward for two matching private surface buffers.
-+            // Never touch an IOSurface, a framebuffer, or a foreign allocation.
-+            if (dst && dst!=res && r[kNvResType]!=0xc0) {
-+                const unsigned char *d = (const unsigned char *)dst;
-+                auto *other=nvres_vidmem(dst);
-+                if (other && other!=vm && other->fAccel==a && vm->fAccel==a &&
-+                    !other->fScanout && other->fRmHandle && other->fRmHandle!=vm->fRmHandle &&
-+                    other->fKva && other->fBytes>=len && d[kNvResType]==r[kNvResType] &&
-+                    *(const volatile unsigned short *)(d+kNvResWidth)==w &&
-+                    *(const volatile unsigned short *)(d+kNvResHeight)==h &&
-+                    *(const volatile unsigned *)(d+0xb8)==pitch) {
-+                    memcpy(other->fKva,sb->getBytesNoCopy(),len);
-+                    __asm__ volatile("sfence" ::: "memory");
-+                    OSAddAtomic64(1,&gVioMirrors);
-+                }
-+            }
 +            NMVFrame f = {(const volatile unsigned *)sb->getBytesNoCopy(),w,h,pitch,NV_IOP_FMT_BGRA};
 +            const OSSymbol *fn = OSSymbol::withCStringNoCopy(NMV_PRESENT);
 +            if (fn) {
@@ -806,22 +768,9 @@ index 7e3ddbc..0b7cc6f 100644
 +    if (!a || !a->hasVirtioPanel() || gNvHeadsPiped != 0x10) return false;
 +    uint64_t t = mach_absolute_time();
 +    int sel = gVioSource;
-+    bool one=nvAccelResHasContent(first), two=nvAccelResHasContent(second);
-+    OSAddAtomic64(1,&gVioPairs[(one?1:0)|(two?2:0)]);
-+    // Compare only allocation cookies, never export addresses or hold borrowed objects.
-+    static uint64_t prev[2];
-+    auto *m1=first?nvres_vidmem(first):nullptr, *m2=second?nvres_vidmem(second):nullptr;
-+    uint64_t ids[2]={m1?m1->fAllocationCookie:0,m2?m2->fAllocationCookie:0};
-+    for(int i=0;i<2;i++) {
-+        auto old=__atomic_exchange_n(&prev[i],ids[i],__ATOMIC_RELAXED);
-+        for(int j=0;j<2;j++) if(old && old==ids[j]) OSAddAtomic64(1,&gVioLinks[2*i+j]);
-+    }
-+    int dir=gVioForward;
 +    auto *src = sel==2 ? second : sel==1 ? first :
-+        dir==1 ? (one?first:nullptr) : dir==2 ? (two?second:nullptr) :
-+        two ? second : one ? first : nullptr;
-+    auto *dst = dir==1 && src==first ? second : dir==2 && src==second ? first : nullptr;
-+    if (!nvVirtualSwap(a,src,dst)) OSAddAtomic64(1,&gVio_drop);
++        nvAccelResHasContent(second) ? second : nvAccelResHasContent(first) ? first : nullptr;
++    if (!nvVirtualSwap(a,src)) OSAddAtomic64(1,&gVio_drop);
 +    vioTime(&gVio_swap,t);
 +    return true;
 +}

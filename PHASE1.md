@@ -2,6 +2,59 @@
 
 **状态**　Sequoia 15.8.4 已验证单独 VirtIO 2D 桌面。使用原版 PVE QEMU，修改了测试 VM 的显示设备、OpenCore 启动盘及内核扩展。目标是单颗 A16 PF、2560×1440、60 Hz。尚未验证 macOS 26。
 
+### 动态桌面复测和更正
+
+在登录后移动窗口时，WindowServer 的主线程采样出现 CompositorSW::CompositeLayersToDestination 和 IOAccelWriteLockSurfaceWithOptions。CoreDisplay 反复记录 copy_forward_region 失败，错误码 0xe00002c7。启动时的 Metal compositor activated、A16 能做离屏绘制、复制引擎读回帧都不足以证明动态桌面持续硬件合成。下文首次测试的结果按此理解。
+
+将这颗 PF 的 BAR1 从 256 MiB 调到 512 MiB，映射预算从 192 增到 384 MiB。映射拒绝计数归零，残影仍存在。只在实验 VM 的 OC 中给 VirtIO PCI 设备设置 class-code 字节 00 80 ff 00，配合仅按厂商和设备 ID 匹配的 NMVirtioTransport，让 AppleGPUWrangler 只列出 A16，原先约一分钟的等待消失。此改动仅用于混合模式，旧版会退回 IONDRVFramebuffer。保留原 CPU 标识。
+
+| 构建 | 采样 | 成功提交 | 观测 |
+|---|---:|---:|---|
+| 50826276829，256 MiB | 60 秒 | 1198 | 19.97 次/秒，窗口退出有阴影 |
+| 50826276829，512 MiB | 18 秒 | 480 | 26.67 次/秒，窗口退出有残影 |
+| 50832744972，隔离软件写入，调回自动选择帧源 | 23 秒 | 492 | 另有 493 次跳过，固定单一帧源会黑屏 |
+| 50834987375，直接写 VirtIO backing | 25 秒 | 562 | 另有 562 次跳过，22.48 次/秒 |
+
+50834987375 样本中同步 swap 总耗时按有效帧分摊约 13.62 ms，包含 CE 调用 8.46 ms 和提交 4.01 ms。异步工作线程按 600 次已公布刷新计算，传输 4.38 ms、刷新 0.34 ms，不能与同步耗时直接相加。IORegistry 每 60 帧更新，短样本的统计窗口不完全一致。测试同时存在后台任务和采样开销。计数器没有测量物理 PCIe 吞吐量。
+
+### 残影复现方法
+
+在登录后的单屏 2560×1440、1× 缩放环境下，保持鼠标静止，保存一张原生尺寸的 QEMU 截图。运行 a16-motion，待窗口关闭约两秒再截图。运行 `python3 check-motion.py before.png after.png`，需安装 Pillow。脚本仅比较覆盖窗口轨迹的区域，忽略每个通道不超过 8 的差异。它不能判断运动时是否撕裂。
+
+诊断构建 50836731339 中，一次 12 秒的测试有 487 次交换，244 次仅第二个资源包含有效采样，另 243 次两个资源的采样都为零。未做回写时，退出后有 185076 个像素不同。把第二个资源复制到第一个的实验仍残留 185076 个像素，且速度下降，已撤回。最终的内核补丁对应构建 50834987375。
+
+可用以下命令编译两个无外部依赖的测试程序。a16-pulse 在左下角放置 4×4 像素、不接收鼠标的窗口，监测合成提交计数。画面更新停止约 90 ms 后，它尝试触发四次小范围重绘，再暂时忽略自身触发的提交。仅用于验证末帧滞留，不保证刷新同步或消除所有残影。默认运行 90 秒，参数 0 表示持续到退出。
+
+```bash
+clang -Os a16-motion.c -o a16-motion
+clang -Os a16-pulse.c -o a16-pulse
+./a16-pulse 120 &
+sleep 3
+./a16-motion 70 &
+sleep 4
+python3 measure-phase1.py
+wait
+```
+
+### 末帧与吞吐量对照
+
+在恢复 50834987375 后，使用默认带标题窗口的长测中，程序运行 68 秒，要求 4079 次位置更新。中段请求采样 60 秒，两端整数时间戳相差 61 秒。nmhybrid_frames 增加 1231，VirtIO 已公布刷新增加 1200。按 61 秒估算约 20.2 次提交/秒和 19.7 次刷新/秒。同步 swap 总计 22.38 秒，按每次有效提交分摊 18.18 ms，包含 CE 调用 13.37 ms 和写入面板 4.06 ms。异步传输 3.78 ms，刷新 0.23 ms。等待计数为零，不能证明已对所有非 IOSurface 写入建立完成栅栏。
+
+长测和短测退出后的检查区域均为 0 个差异像素。终止 a16-pulse 后再测，差异为 185076 个像素，重新启动 a16-pulse 后回到 0。空闲连续 3 秒提交计数保持不变。这是用户态的末帧补刷，移动中的撕裂、帧序和每个浏览器实际看到的帧仍需独立验证。退出程序即可取消辅助刷新。
+
+在 PVE 读取该 PF 及上游 PCIe 链路状态。移动窗口期间 4 次采到板内 2.5 GT/s ×4，板外主机侧读到 8 GT/s ×8。用独立的 Metal 负载做对照，期间每约 0.4 秒读一次该 PF 的 current_link_speed。额外负载会影响功耗和计算量，仅用于测试。
+
+| 负载及窗口 | 采样时长 | 16 GT/s ×4 样本 | CE 每有效帧 | 桌面提交/秒 |
+|---|---:|---:|---:|---:|
+| 不加负载，带标题 | 22 秒 | 0/4 | 12.79 ms | 20.23 |
+| Metal 每轮间隔 12 ms，带标题 | 32 秒 | 80/80 | 2.31 ms | 24.13 |
+| Metal 每轮间隔 42 ms，带标题，另采样进程 | 32 秒 | 77/80 | 2.33 ms | 21.50 |
+| Metal 每轮间隔 12 ms，无标题和阴影 | 32 秒 | 78/80 | 2.33 ms | 30.31 |
+
+42 ms 组的 5 秒采样中，WindowServer 主线程 1458 个样本有 829 个位于 CompositorSW 的图层合成调用，193 个位于 IOAccelWriteLockSurfaceWithOptions。采样比例不能直接换算成每帧 GPU 耗时。后续应检查 CoreDisplay 的合成目标选择和 copy_forward_region 失败，验证能否进入 IOP 事务。单独加速传输不足以达到 60 fps。
+
+复测时先编译 `clang -Os a16-load.c -o a16-load`。在另一个终端启动 `A16_DELAY_US=12000 ./a16-load --render`，持续约 44 秒，每 120 帧验证一次读回。同步启动 `./a16-motion 40`，简化窗口测试改用 `./a16-motion 40 plain`。在起动后约 4 秒和 36 秒取计数器差值。a16-load 报告的离屏速度不计入桌面成绩。
+
 ### 独立输出实测
 
 [构建 50816724457](https://github.com/Cangkong-Technologies/A16-Actions/actions/runs/50816724457) 将 NMGopFB 的 IOFBDependentIndex 改为 0，仅在 NVAccel 内部映射到逻辑槽位 4。此前索引为 4 时，唯一的屏幕在 WindowServer 查询属性时触发 IOFramebuffer::extGetAttribute 崩溃。使用 OSBundleRequired Root、IONameMatch pci1af4,1050 和本地签名的辅助内核集合启动。独立测试阶段移除 hostpci0，只装 panel，保留原版 NVRMFB 和 NVAccel。
@@ -26,7 +79,7 @@ AppleGPUWrangler 的 debug-gpus 显示同一颗 GPU 具有加速器和帧缓冲�
 
 Sequoia 上的内核日志显示 NVSurface::submitSwapCopy 收到了 2560×1440、每行 10240 字节的缓冲区，原始 copyToScanout 遇到空的物理主屏指针会直接退出。新路径复用 NVIDIA 复制引擎和已有的连续暂存区，在调用返回前把 BGRA8 色彩数据交给 NMGopFB。仅处理明确识别的单个虚拟屏、紧密排列的 32 位像素及支持的两种尺寸。虚拟屏不执行物理翻页。
 
-### 单颗 A16 合成桌面实测
+### 单颗 A16 读回与桌面输出初测
 
 Sequoia 15.8.4 (24H326) 上，系统把在线的 2560×1440 主屏列在 NVIDIA A16 下。WindowServer 启用了 Metal 合成，内核记录了 VirtIO swap submitted 和 first NVAccel frame flushed to virtio scanout 0。登录后可以在 QEMU 控制台操作 Finder。标准 Metal API 枚举一颗 A16，计算测试通过 1024/1024，简单离屏绘制与同步读回约 296 fps。
 
