@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 target=${1:-all}
-bundles=(panel/NMGopFB.kext)
+bundles=(panel/NMGopFB.kext agdc/NVRMAGDC.kext)
 case "$target" in
   all)
     work=$(mktemp -d "$RUNNER_TEMP/ogkm.XXXXXX")

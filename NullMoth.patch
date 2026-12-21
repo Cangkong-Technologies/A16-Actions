@@ -508,6 +508,40 @@ index 7e3ddbc..683f17d 100644
      sym->release();
      if (r != kIOReturnSuccess || !h.kapiDevice) {
          if (nvRmHandlesLogged < 8) { nvRmHandlesLogged++;
+diff --git a/kexts/NVRMAGDC/nvrm-agdc.cpp b/kexts/NVRMAGDC/nvrm-agdc.cpp
+index a112557..bcf590b 100644
+--- a/kexts/NVRMAGDC/nvrm-agdc.cpp
++++ b/kexts/NVRMAGDC/nvrm-agdc.cpp
+@@ -208,11 +208,19 @@ static void nvdaAgdcDropFB(void)
+     nvdaAgdcDropTable();
+     nvdaAgdcUnlock();
+ }
++static const char *nmDisplayClass() {
++    int pipe = 0, virtio = 0;
++    return PE_parse_boot_argn("nmpipe", &pipe, sizeof pipe) && pipe == 1 &&
++           PE_parse_boot_argn("nmvirtio", &virtio, sizeof virtio) && virtio == 1
++        ? "NMGopFB" : "NVRMNVDAFramebuffer";
++}
+ static void nvdaAgdcTargets(IOService **pci, IOService **fb)
+ {
+     *pci = nullptr; *fb = nullptr;
+-    OSDictionary *m = IOService::serviceMatching("NVRMNVDAFramebuffer"); if (!m) return;
++    OSDictionary *m = IOService::serviceMatching(nmDisplayClass()); if (!m) return;
+     IOService *f = IOService::copyMatchingService(m); m->release(); if (!f) return;
++    if (f->metaCast("NMGopFB") && (!f->getProvider() || !f->getProvider()->metaCast("NVRMDisplay") ||
++        f->getProperty("NMVirtioOutputV1") != kOSBooleanTrue)) { f->release(); return; }
+     IOService *p = f->getProvider(); int hops = 0;
+     while (p && !p->metaCast("IOPCIDevice") && hops++ < 8) p = p->getProvider();
+     if (!p || !p->metaCast("IOPCIDevice")) { f->release(); return; }
+@@ -225,7 +233,7 @@ static void nvdaAgdcScan(IOService *pci)
+ {
+     nvdaAgdcDropTable(); gAgdcScanLogged = 0;
+     IOService *tab[kAgdcMaxFB] = {}; unsigned seen = 0, noidx = 0, range = 0, dup = 0, other = 0, hole = 0;
+-    OSDictionary *m = IOService::serviceMatching("NVRMNVDAFramebuffer");
++    OSDictionary *m = IOService::serviceMatching(nmDisplayClass());
+     OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr; OSSafeReleaseNULL(m);
+     if (!it) { snprintf(gAgdcFBMap, sizeof gAgdcFBMap, "n=0 (no iterator: the earlier one-head reply)"); FBLOG("AGDC: slot table %s", gAgdcFBMap); return; }
+     OSObject *o;
 diff --git a/kexts/NVRMFB/fb/Info.plist b/kexts/NVRMFB/fb/Info.plist
 index 8110d28..73cc9b9 100644
 --- a/kexts/NVRMFB/fb/Info.plist
