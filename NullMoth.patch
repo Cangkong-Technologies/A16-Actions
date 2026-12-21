@@ -380,7 +380,7 @@ index 0000000..2d4b7f7
 +    return copy && index == 4 && gop && marked;
 +}
 diff --git a/kexts/NVRM/accel/nvrm-accel.cpp b/kexts/NVRM/accel/nvrm-accel.cpp
-index 7e3ddbc..e783995 100644
+index 7e3ddbc..fa4ace5 100644
 --- a/kexts/NVRM/accel/nvrm-accel.cpp
 +++ b/kexts/NVRM/accel/nvrm-accel.cpp
 @@ -90,6 +90,7 @@ static bool nvaccel_verbose() { static int v = -1; if (v < 0) { int x = 0; v = P
@@ -617,6 +617,86 @@ index 7e3ddbc..e783995 100644
      sym->release();
      if (r != kIOReturnSuccess || !h.kapiDevice) {
          if (nvRmHandlesLogged < 8) { nvRmHandlesLogged++;
+@@ -3185,7 +3271,7 @@ bool nvAccelResHasContent(IOAccelResource2 *res)
+     const unsigned w     = *(const volatile unsigned short *)(r + kNvResWidth);
+     const unsigned h     = *(const volatile unsigned short *)(r + kNvResHeight);
+     const unsigned pitch = *(const volatile unsigned int   *)(r + 0xb8);
+-    if (!w || !h || pitch < 4) return false;
++    if (!w || !h || pitch < 4ull*w || (unsigned long long)pitch*h > vm->fBytes) return false;
+     const volatile unsigned int *px = (const volatile unsigned int *)vm->fKva;
+     const unsigned ppr = pitch / 4;
+     for (unsigned iy = 1; iy <= 4; iy++)
+@@ -3208,13 +3294,69 @@ void nvAccelSwapProbe(IOAccelResource2 *a1, IOAccelResource2 *a2)
+ static unsigned nvFlipWhy = 0;
+ #define NVFLIPWHY(...) do { if (nvFlipWhy < 20) { nvFlipWhy++; ALOG(__VA_ARGS__); } } while (0)
+ 
++// Sequoia can present via NVSurface::submitSwapCopy instead of an IOP transaction.
++// The source is only valid during this call. Stage the completed frame using
++// the same serialized copy engine path as NVResource::pageoff.
++static SInt64 gVirtioSwapOK = 0, gVirtioSwapFailed = 0;
++static bool nvVirtualSwap(NVAccel *a, IOAccelResource2 *res) {
++    auto *vm = nvres_vidmem(res);
++    if (!vm || !vm->fRmHandle || vm->fScanout) return false;
++    const unsigned char *r = (const unsigned char *)res;
++    const unsigned w = *(const volatile unsigned short *)(r+kNvResWidth);
++    const unsigned h = *(const volatile unsigned short *)(r+kNvResHeight);
++    const unsigned pitch = *(const volatile unsigned *)(r+0xb8);
++    const unsigned long long len = (unsigned long long)h*pitch;
++    if (!nmvMode(w,h) || pitch != w*4 || len > vm->fBytes) return false;
++    NVRMRmHandles handles = {};
++    if (!nvAccelRmHandles(a,&handles)) return false;
++    IOLock *lk = nvSVStageLock();
++    if (!lk) return false;
++    IOLockLock(lk);
++    auto *sb = nvSVStage(len);
++    IOByteCount sl = 0;
++    addr64_t sp = sb ? sb->getPhysicalSegment(0,&sl,kIOMemoryMapperNone) : 0;
++    const unsigned pages = (unsigned)((len+4095)/4096);
++    auto *pa = sp && sl >= len ? (unsigned long long *)IOMalloc(pages*sizeof(unsigned long long)) : nullptr;
++    bool ok = false;
++    unsigned st = NVRM_SS_OFF;
++    if (pa) {
++        for (unsigned k=0;k<pages;k++) pa[k] = sp + 4096ull*k;
++        NVRMSurfPageoff q = {};
++        q.version=NVRM_SS_RM_VERSION; q.status=NVRM_SS_OFF;
++        q.kapiDevice=handles.kapiDevice; q.kapiMemory=vm->fRmHandle;
++        q.pages=pa; q.pageCount=pages; q.length=len;
++        IOService *nvrm = nvAccelNVRM(a);
++        const OSSymbol *sym = OSSymbol::withCStringNoCopy(NVRM_SS_FN_PAGEOFF);
++        if (nvrm && sym) nvrm->callPlatformFunction(sym,false,&q,nullptr,nullptr,nullptr);
++        if (sym) sym->release();
++        st = q.status;
++        if (st == 0) {
++            NMVFrame f = {(const volatile unsigned *)sb->getBytesNoCopy(),w,h,pitch,NV_IOP_FMT_BGRA};
++            const OSSymbol *fn = OSSymbol::withCStringNoCopy(NMV_PRESENT);
++            if (fn) {
++                ok = a->fFBs[4]->callPlatformFunction(fn,false,&f,nullptr,nullptr,nullptr) == kIOReturnSuccess;
++                fn->release();
++            }
++        } else if (st == 0x65u) gNVSVStageBuf = nullptr;
++        IOFree(pa,pages*sizeof(unsigned long long));
++    }
++    IOLockUnlock(lk);
++    if (ok) {
++        OSAddAtomic64(1,&gCntHyFrames);
++        OSAddAtomic64((SInt64)w*h,&gCntHyWords);
++        if (OSAddAtomic64(1,&gVirtioSwapOK) < 3) ALOG("VirtIO swap submitted %ux%u pitch %u",w,h,pitch);
++    } else if (OSAddAtomic64(1,&gVirtioSwapFailed) < 3) ALOG("VirtIO swap failed, CE status 0x%x",st);
++    return ok;
++}
++
+ #define NVSCANOUT_COPY_MAX 120
+ static unsigned nvScanoutCopies = 0;
+ static bool nvAccelCopyToScanout(IOAccelResource2 *res)
+ {
+-    if (nvScanoutCopies >= NVSCANOUT_COPY_MAX) return false;
+     if (!res) return false;
+     NVAccel *a = NVAccel::forDisplay();
++    if (a && a->hasVirtioPanel() && gNvHeadsPiped == 0x10) return nvVirtualSwap(a,res);
++    if (nvScanoutCopies >= NVSCANOUT_COPY_MAX) return false;
+     if (!a || !a->fFB) { NVFLIPWHY("copyToScanout: no accelerator/framebuffer"); return false; }
+     if (gNvHeadsPiped & (gNvHeadsPiped - 1)) { NVFLIPWHY("copyToScanout: refused -- heads piped 0x%x, no way to tell whose frame this is", gNvHeadsPiped); return false; }
+     NVVidMemory *vm = nvres_vidmem(res);
 diff --git a/kexts/NVRMAGDC/nvrm-agdc.cpp b/kexts/NVRMAGDC/nvrm-agdc.cpp
 index a112557..bcf590b 100644
 --- a/kexts/NVRMAGDC/nvrm-agdc.cpp
