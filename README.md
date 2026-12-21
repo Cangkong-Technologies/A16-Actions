@@ -1,8 +1,8 @@
 # A16 与 VirtIO 显示实验
 
-在 PVE 的 macOS 虚拟机内尝试用单颗 NVIDIA A16 渲染，由 VirtIO 2D 输出 2560×1440 画面，目标 60 Hz。这里保存实验补丁和手动构建流程。尚未实机验证。
+PVE 上的 macOS Sequoia 15.8.4 已用单颗 NVIDIA A16 合成桌面，由 VirtIO 2D 输出 2560×1440 画面。移动窗口测试约 18 次刷新/秒，存在残影和关机超时，尚未达到 2K60。详见[测试记录](PHASE1.md)。
 
-在 Actions → A16 Phase 1 → Run workflow 手动选择 all 或 panel。all 构建三个组件，包含两个版本的 NVAccel。panel 只构建 NMGopFB，适合定位输出模块的编译问题。工作流锁定上游提交和 Xcode 16.4，在 macos-15 上交叉编译 x86_64，若 runner 移除该版本需更新 DEVELOPER_DIR。
+在 Actions → A16 Phase 1 → Run workflow 手动选择 all 或 panel。panel 构建 NMGopFB 和 NVRMAGDC。all 额外构建 NVRMFB 和两个版本的 NVAccel。工作流锁定上游提交和 Xcode 16.4，在 macos-15 上交叉编译 x86_64，若 runner 移除该版本需更新 DEVELOPER_DIR。
 
 成功时从 Artifacts 下载 unsigned 压缩包，解压后执行 `tar -xzf phase1.tar.gz`，用 `shasum -a 256 -c SHA256SUMS` 核验。编译错误见 A16-build-logs 和工作流日志。产物保存 7 天。仅执行手动构建，未配置发布、签名、安装或远程部署。
 
