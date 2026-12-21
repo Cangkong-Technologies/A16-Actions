@@ -1,17 +1,17 @@
 --- a/src/video.cpp
 +++ b/src/video.cpp
-@@ -7,7 +7,9 @@
- #include <array>
+@@ -8,5 +8,10 @@
  #include <atomic>
  #include <bitset>
 +#include <cstdlib>
++#ifdef __APPLE__
++  #include <dlfcn.h>
++#endif
  #include <list>
 +#include <string_view>
  #include <thread>
  #include <utility>
-
-@@ -2076,5 +2078,12 @@
-       // We forcefully reset the flags to avoid clash on reuse of AVCodecContext
+@@ -2077,4 +2082,23 @@
        ctx->flags = 0;
        ctx->flags |= AV_CODEC_FLAG_CLOSED_GOP | AV_CODEC_FLAG_LOW_DELAY;
 +#ifdef __APPLE__
@@ -19,6 +19,18 @@
 +      if (const char *opt = std::getenv("SUNSHINE_VT_SKIP_LLRC");
 +          opt && std::string_view(opt) == "1"sv && encoder.name == "videotoolbox"sv) {
 +        ctx->flags &= ~AV_CODEC_FLAG_LOW_DELAY;
++        // NVMTL registers VideoToolbox encoders while enumerating Metal devices.
++        static const bool enumerated = [] {
++          auto *metal = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_NOW | RTLD_LOCAL);
++          if (!metal) {
++            return false;
++          }
++          auto copy_devices = reinterpret_cast<void *(*)()>(dlsym(metal, "MTLCopyAllDevices"));
++          // Keep the array and driver resident for the lifetime of the process.
++          static void *devices = copy_devices ? copy_devices() : nullptr;
++          return devices != nullptr;
++        }();
++        BOOST_LOG(info) << "A16 compatibility: Metal enumeration " << (enumerated ? "ready" : "failed");
 +      }
 +#endif
 
