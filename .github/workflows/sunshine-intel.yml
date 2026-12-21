@@ -54,12 +54,15 @@ jobs:
         working-directory: Sunshine
         run: |
           cpack -G DragNDrop --config build/CPackConfig.cmake
-          ls -lh *.dmg
+          dmg=build/cpack_artifacts/Sunshine.dmg
+          test -s "$dmg"
+          hdiutil verify "$dmg"
+          shasum -a 256 "$dmg"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: Sunshine-A16-Intel-test
           path: |
-            Sunshine/*.dmg
+            Sunshine/build/cpack_artifacts/Sunshine.dmg
             Sunshine-A16-llrc.patch
             Sunshine/LICENSE*
             .github/workflows/sunshine-intel.yml
