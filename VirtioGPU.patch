@@ -1,0 +1,378 @@
+diff --git a/src/NMScanout.hpp b/src/NMScanout.hpp
+new file mode 100644
+index 0000000..10dc944
+--- /dev/null
++++ b/src/NMScanout.hpp
+@@ -0,0 +1,109 @@
++// Single worker owns the virtqueue. Producer writes only the CPU aperture.
++#pragma once
++#ifndef NMV_HOST_TEST
++#include "VirtioGPUDevice.hpp"
++#include <IOKit/IOLocks.h>
++#include <kern/thread_call.h>
++#endif
++
++class NMScanout {
++    VirtioGPUDevice device;
++    IOBufferMemoryDescriptor *screen = nullptr, *backing = nullptr;
++    IOLock *lock = nullptr;
++    thread_call_t work = nullptr;
++    unsigned width = 0, height = 0, bytes = 0;
++    unsigned long long produced = 0, shown = 0, transfers = 0;
++    unsigned long long gpuFlushes = 0;
++    bool failed = false;
++    IOService *owner = nullptr;
++
++    static IOBufferMemoryDescriptor *alloc(unsigned size) {
++        auto *m = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++            kIOMemoryPhysicallyContiguous | kIODirectionInOut | kIOMemoryMapperNone,
++            size, 0x00000000fffff000ull);
++        if (!m) return nullptr;
++        if (m->prepare() != kIOReturnSuccess) { m->release(); return nullptr; }
++        IOByteCount length = 0;
++        auto addr = m->getPhysicalSegment(0, &length, kIOMemoryMapperNone);
++        if (!addr || length < size || addr > 0x100000000ull - size) {
++            m->complete(); m->release(); return nullptr;
++        }
++        bzero(m->getBytesNoCopy(), size);
++        return m;
++    }
++
++    static void flush(thread_call_param_t arg, thread_call_param_t) {
++        auto *s = static_cast<NMScanout *>(arg);
++        if (s->failed) return;
++        IOLockLock(s->lock);
++        const auto seq = s->produced;
++        // Mirror software drawing before the first GPU frame. Once the pipe runs,
++        // only transfer new frames. If QEMU falls behind, snapshot the latest one.
++        if (seq && seq == s->shown) { IOLockUnlock(s->lock); return; }
++        memcpy(s->backing->getBytesNoCopy(), s->screen->getBytesNoCopy(), s->bytes);
++        IOLockUnlock(s->lock);
++        if (!s->device.transferToHost(1, s->width, s->height) ||
++            !s->device.flushResource(1, s->width, s->height)) {
++            IOLockLock(s->lock);
++            s->failed = true;
++            IOLockUnlock(s->lock);
++            s->owner->setProperty("NMVirtioFailed", kOSBooleanTrue);
++            IOLog("NMGopFB: virtio transfer/flush failed, submissions stopped\n");
++            return;
++        }
++        const bool firstFrame = seq && !s->shown;
++        if (firstFrame) {
++            IOLog("NMGopFB: first NVAccel frame flushed to virtio scanout 0\n");
++            nvrm_guard_display_up("NVAccel frame flushed to VirtIO");
++        }
++        s->shown = seq;
++        ++s->transfers;
++        if (seq) ++s->gpuFlushes;
++        if (s->transfers == 1 || firstFrame || (seq ? !(s->gpuFlushes % 60) : !(s->transfers % 60))) {
++            s->owner->setProperty("NMVirtioFrameFlushes", s->gpuFlushes, 64);
++            s->owner->setProperty("NMVirtioTransfers", s->transfers, 64);
++            s->owner->setProperty("NMVirtioSequence", seq, 64);
++        }
++    }
++public:
++    bool start(IOService *fb, IOPCIDevice *pci, unsigned w, unsigned h) {
++        if (!nmvMode(w, h)) return false;
++        owner = fb; width = w; height = h; bytes = w * h * 4;
++        lock = IOLockAlloc();
++        screen = alloc(bytes);
++        backing = alloc(bytes);
++        work = thread_call_allocate_with_options(flush, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
++        if (!lock || !screen || !backing || !work) return false;
++        return device.init(pci) && device.getNumScanouts() &&
++            device.createResource2D(1, VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM, w, h) &&
++            device.attachBacking(1, backing, bytes) && device.setScanout(0, 1, w, h);
++    }
++    void tick() { if (work) thread_call_enter(work); }
++    void stop() {
++        // VBL has already stopped. Drain the only submitter before device reset.
++        if (work) {
++            thread_call_cancel(work);
++            while (!thread_call_free(work)) { thread_call_cancel(work); IOSleep(5); }
++            work = nullptr;
++        }
++        device.free();
++        if (lock) IOLockLock(lock);
++        if (backing) { backing->complete(); backing->release(); backing = nullptr; }
++        if (lock) IOLockUnlock(lock);
++    }
++    ~NMScanout() {
++        stop();
++        if (screen) { screen->complete(); screen->release(); screen = nullptr; }
++        if (lock) { IOLockFree(lock); lock = nullptr; }
++    }
++    void *pixels() { return screen ? screen->getBytesNoCopy() : nullptr; }
++    uint64_t address() { return screen->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone); }
++    bool present(const NMVFrame &frame) {
++        if (!lock) return false;
++        IOLockLock(lock);
++        const bool ok = !failed && backing && nmvCopy(static_cast<unsigned *>(pixels()), width, height, frame);
++        if (ok) ++produced;
++        IOLockUnlock(lock);
++        return ok;
++    }
++};
+diff --git a/src/VirtioGPUDevice.cpp b/src/VirtioGPUDevice.cpp
+index 5e90b1f..c9be7e4 100644
+--- a/src/VirtioGPUDevice.cpp
++++ b/src/VirtioGPUDevice.cpp
+@@ -4,6 +4,10 @@
+ 
+ #include "VirtioGPUDevice.hpp"
+ #include <IOKit/IOLib.h>
++#include <IOKit/IODeviceMemory.h>
++
++static_assert(sizeof(virtio_gpu_transfer_to_host_2d) == 56);
++static_assert(sizeof(virtio_gpu_resource_flush) == 48);
+ #include <libkern/OSAtomic.h>
+ 
+ #define VDEV_LOG(fmt, ...) IOLog("[VirtioGPUDevice] " fmt "\n", ##__VA_ARGS__)
+@@ -43,6 +47,12 @@ bool VirtioGPUDevice::init(IOPCIDevice* pciDevice)
+ 
+ void VirtioGPUDevice::free()
+ {
++    if (mCommonCfg) {
++        mCommonCfg->device_status = VIRTIO_CONFIG_STATUS_RESET;
++        OSSynchronizeIO();
++        for (unsigned n = 0; n < 100 && mCommonCfg->device_status; ++n) IOSleep(1);
++        if (mCommonCfg->device_status && mPCIDevice) mPCIDevice->setBusMasterEnable(false);
++    }
+     mControlQueue.free();
+     mCursorQueue.free();
+ 
+@@ -67,7 +77,7 @@ void VirtioGPUDevice::free()
+  */
+ bool VirtioGPUDevice::scanCapabilities()
+ {
+-    uint8_t capOffset = mPCIDevice->configRead8(kIOPCIConfigCapabilitiesPtr) & 0xFC;
++    uint8_t capOffset = mPCIDevice->configRead8(0x34) & 0xFC;
+     if (capOffset == 0) return false;
+ 
+     int maxCaps = 64;
+@@ -75,20 +85,27 @@ bool VirtioGPUDevice::scanCapabilities()
+         uint8_t capId   = mPCIDevice->configRead8(capOffset + 0);
+         uint8_t capNext = mPCIDevice->configRead8(capOffset + 1);
+ 
+-        if (capId == 0x09) {  // vendor-specific
++        if (capId == 0x09 && capOffset <= 0xf0 && mPCIDevice->configRead8(capOffset + 2) >= 16) {  // vendor-specific
+             uint8_t  cfgType = mPCIDevice->configRead8 (capOffset + 3);
+             uint8_t  barNum  = mPCIDevice->configRead8 (capOffset + 4);
+             uint32_t offset  = mPCIDevice->configRead32(capOffset + 8);
+ 
+             volatile uint8_t* barBase = mapBAR(barNum);
+             if (!barBase) { capOffset = capNext & 0xFC; continue; }
++            uint32_t span = mPCIDevice->configRead32(capOffset + 12);
++            if (!span || (uint64_t)offset + span > mBarMaps[barNum]->getLength()) {
++                capOffset = capNext & 0xFC; continue;
++            }
+             volatile uint8_t* zone = barBase + offset;
+ 
+             switch (cfgType) {
+                 case VIRTIO_PCI_CAP_COMMON_CFG:
++                    if (span < sizeof(virtio_pci_common_cfg)) return false;
+                     mCommonCfg = reinterpret_cast<volatile virtio_pci_common_cfg*>(zone);
+                     break;
+                 case VIRTIO_PCI_CAP_NOTIFY_CFG:
++                    if (capOffset > 0xec || mPCIDevice->configRead8(capOffset + 2) < 20) return false;
++                    mNotifyLength = span;
+                     mNotifyBase          = zone;
+                     mNotifyOffMultiplier = mPCIDevice->configRead32(capOffset + 16);
+                     break;
+@@ -96,6 +113,7 @@ bool VirtioGPUDevice::scanCapabilities()
+                     mIsrStatus = zone;
+                     break;
+                 case VIRTIO_PCI_CAP_DEVICE_CFG:
++                    if (span < sizeof(virtio_gpu_config)) return false;
+                     mDeviceCfg = reinterpret_cast<volatile virtio_gpu_config*>(zone);
+                     break;
+             }
+@@ -139,7 +157,7 @@ volatile uint8_t* VirtioGPUDevice::mapBAR(uint8_t barNum)
+     for (unsigned int idx = 0; idx < 8; idx++) {
+         IODeviceMemory* candidate = mPCIDevice->getDeviceMemoryWithIndex(idx);
+         if (!candidate) break;
+-        if ((uint64_t)candidate->getPhysicalAddress() == physAddr) {
++        if ((uint64_t)candidate->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone) == physAddr) {
+             barMem = candidate;
+             break;
+         }
+@@ -174,6 +192,7 @@ bool VirtioGPUDevice::performInit()
+         }
+     }
+ 
++    if (mCommonCfg->device_status != 0) return false;
+     mCommonCfg->device_status = VIRTIO_CONFIG_STATUS_ACK | VIRTIO_CONFIG_STATUS_DRIVER;
+     OSSynchronizeIO();
+ 
+@@ -187,7 +206,8 @@ bool VirtioGPUDevice::performInit()
+     (void)devFeatures0;
+ 
+     uint32_t driverFeatures1 = 0;
+-    if (devFeatures1 & 1) driverFeatures1 |= 1;  // VIRTIO_F_VERSION_1
++    if (!(devFeatures1 & 1)) return false;
++    driverFeatures1 = 1;  // VIRTIO_F_VERSION_1
+ 
+     mCommonCfg->driver_feature_select = 0;
+     OSSynchronizeIO();
+@@ -210,12 +230,12 @@ bool VirtioGPUDevice::performInit()
+     }
+ 
+     if (!mControlQueue.init(mPCIDevice, mCommonCfg, mNotifyBase,
+-                            mNotifyOffMultiplier, 0)) {
++                            mNotifyOffMultiplier, mNotifyLength, 0)) {
+         mCommonCfg->device_status = VIRTIO_CONFIG_STATUS_FAILED;
+         return false;
+     }
+     mCursorQueue.init(mPCIDevice, mCommonCfg, mNotifyBase,
+-                      mNotifyOffMultiplier, 1);  // optional
++                      mNotifyOffMultiplier, mNotifyLength, 1);  // optional
+ 
+     mCommonCfg->device_status = status | VIRTIO_CONFIG_STATUS_DRIVER_OK;
+     OSSynchronizeIO();
+@@ -266,7 +286,9 @@ bool VirtioGPUDevice::attachBacking(uint32_t resourceId,
+     req.hdr.hdr.type    = VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING;
+     req.hdr.resource_id = resourceId;
+     req.hdr.nr_entries  = 1;
+-    req.entry.addr      = (uint64_t)memDesc->getPhysicalAddress();
++    IOByteCount contiguous = 0;
++    req.entry.addr = memDesc->getPhysicalSegment(0, &contiguous, kIOMemoryMapperNone);
++    if (!req.entry.addr || contiguous < size || size > 0xffffffffull) return false;
+     req.entry.length    = (uint32_t)size;
+ 
+     virtio_gpu_ctrl_hdr resp = {};
+diff --git a/src/VirtioGPUDevice.hpp b/src/VirtioGPUDevice.hpp
+index 3c74082..18e2bef 100644
+--- a/src/VirtioGPUDevice.hpp
++++ b/src/VirtioGPUDevice.hpp
+@@ -75,6 +75,7 @@ private:
+     volatile uint8_t*               mIsrStatus{nullptr};
+     volatile virtio_gpu_config*     mDeviceCfg{nullptr};
+ 
++    uint32_t mNotifyLength{0};
+     uint32_t mNotifyOffMultiplier{0};
+ 
+     VirtioQueue mControlQueue;
+diff --git a/src/VirtioGPUProtocol.hpp b/src/VirtioGPUProtocol.hpp
+index de7a988..730421f 100644
+--- a/src/VirtioGPUProtocol.hpp
++++ b/src/VirtioGPUProtocol.hpp
+@@ -84,7 +84,7 @@ struct __attribute__((packed)) virtq_used {
+ #define VIRTIO_GPU_F_RESOURCE_BLOB  (1u << 3)
+ #define VIRTIO_GPU_F_CONTEXT_INIT   (1u << 4)
+ 
+-#define VIRTIO_F_VERSION_1          (1u << 32)
++#define VIRTIO_F_VERSION_1          (1ull << 32)
+ 
+ struct __attribute__((packed)) virtio_gpu_config {
+     uint32_t events_read;
+diff --git a/src/VirtioQueue.cpp b/src/VirtioQueue.cpp
+index 3e30ee6..075d378 100644
+--- a/src/VirtioQueue.cpp
++++ b/src/VirtioQueue.cpp
+@@ -16,7 +16,7 @@ VirtioQueue::~VirtioQueue() { free(); }
+ bool VirtioQueue::init(IOPCIDevice* pciDevice,
+                        volatile virtio_pci_common_cfg* commonCfg,
+                        volatile uint8_t* notifyBase,
+-                       uint32_t notifyMult,
++                       uint32_t notifyMult, uint32_t notifyLength,
+                        uint16_t queueIndex)
+ {
+     (void)pciDevice;
+@@ -26,7 +26,10 @@ bool VirtioQueue::init(IOPCIDevice* pciDevice,
+     OSSynchronizeIO();
+ 
+     uint16_t maxSize = commonCfg->queue_size;
+-    if (maxSize == 0) return false;
++    if (maxSize < 2) return false;
++    const uint64_t offset = (uint64_t)notifyMult * commonCfg->queue_notify_off;
++    if ((offset & 1) || offset + 2 > notifyLength) return false;
++    mLastUsedIdx = 0;
+ 
+     mQueueSize = (maxSize < VIRTQ_SIZE) ? maxSize : VIRTQ_SIZE;
+     if (maxSize != mQueueSize) {
+@@ -39,11 +42,13 @@ bool VirtioQueue::init(IOPCIDevice* pciDevice,
+     const size_t usedSize  = sizeof(uint16_t) * 3 + sizeof(virtq_used_elem) * mQueueSize;
+ 
+     auto allocDMA = [](size_t size) -> IOBufferMemoryDescriptor* {
+-        return IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
++        auto *buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+             kernel_task,
+-            kIOMemoryPhysicallyContiguous | kIODirectionInOut,
++            kIOMemoryPhysicallyContiguous | kIODirectionInOut | kIOMemoryMapperNone,
+             size,
+             0x00000000FFFFF000ULL);
++        if (buf && buf->prepare() != kIOReturnSuccess) { buf->release(); return nullptr; }
++        return buf;
+     };
+ 
+     mDescTableMem = allocDMA(descSize);
+@@ -58,15 +63,6 @@ bool VirtioQueue::init(IOPCIDevice* pciDevice,
+         return false;
+     }
+ 
+-    if (mDescTableMem->prepare() != kIOReturnSuccess ||
+-        mAvailRingMem->prepare() != kIOReturnSuccess ||
+-        mUsedRingMem->prepare()  != kIOReturnSuccess ||
+-        mCmdBufMem->prepare()    != kIOReturnSuccess ||
+-        mRespBufMem->prepare()   != kIOReturnSuccess) {
+-        free();
+-        return false;
+-    }
+-
+     mDescTable = static_cast<volatile virtq_desc*>(mDescTableMem->getBytesNoCopy());
+     mAvailRing = static_cast<volatile virtq_avail*>(mAvailRingMem->getBytesNoCopy());
+     mUsedRing  = static_cast<volatile virtq_used*>(mUsedRingMem->getBytesNoCopy());
+@@ -75,6 +71,7 @@ bool VirtioQueue::init(IOPCIDevice* pciDevice,
+     bzero((void*)mAvailRing, availSize + 2);
+     bzero((void*)mUsedRing,  usedSize  + 2);
+ 
++    mAvailRing->flags = VIRTQ_AVAIL_F_NO_INTERRUPT;
+     commonCfg->queue_desc   = (uint64_t)mDescTableMem->getPhysicalAddress();
+     commonCfg->queue_driver = (uint64_t)mAvailRingMem->getPhysicalAddress();
+     commonCfg->queue_device = (uint64_t)mUsedRingMem->getPhysicalAddress();
+@@ -83,8 +80,7 @@ bool VirtioQueue::init(IOPCIDevice* pciDevice,
+     commonCfg->queue_enable = 1;
+     OSSynchronizeIO();
+ 
+-    uint16_t notifyOff = commonCfg->queue_notify_off;
+-    mNotifyAddr = reinterpret_cast<volatile uint16_t*>(notifyBase + notifyMult * notifyOff);
++    mNotifyAddr = reinterpret_cast<volatile uint16_t*>(notifyBase + offset);
+ 
+     mReady = true;
+     return true;
+@@ -146,8 +142,9 @@ bool VirtioQueue::sendCommand(const void* cmdBuf,  size_t cmdSize,
+     notify();
+ 
+     virtq_used_elem usedElem;
+-    if (!pollUsed(usedElem)) {
+-        VQUEUE_LOG("timeout waiting for device response");
++    if (!pollUsed(usedElem) || usedElem.id != 0 || usedElem.len != respSize) {
++        mReady = false;
++        VQUEUE_LOG("timeout or invalid device response");
+         return false;
+     }
+ 
+@@ -180,8 +177,8 @@ bool VirtioQueue::pollUsed(virtq_used_elem& outElem)
+             return true;
+         }
+ 
+-        IODelay(step);
+-        elapsed += step;
++        if (elapsed < 100) { IODelay(step); elapsed += step; }
++        else { IOSleep(1); elapsed += 1000; }
+     }
+     return false;
+ }
+diff --git a/src/VirtioQueue.hpp b/src/VirtioQueue.hpp
+index 73be686..5133a47 100644
+--- a/src/VirtioQueue.hpp
++++ b/src/VirtioQueue.hpp
+@@ -25,7 +25,7 @@ public:
+     bool init(IOPCIDevice* pciDevice,
+               volatile virtio_pci_common_cfg* commonCfg,
+               volatile uint8_t* notifyBase,
+-              uint32_t notifyMult,
++              uint32_t notifyMult, uint32_t notifyLength,
+               uint16_t queueIndex);
+ 
+     void free();

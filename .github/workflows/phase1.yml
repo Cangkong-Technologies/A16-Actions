@@ -1,0 +1,75 @@
+name: A16 Phase 1
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Components to compile
+        type: choice
+        options: [all, panel]
+        default: all
+        required: true
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+      TARGET: ${{ inputs.target }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: nullmoth/nvidia-macos-driver
+          ref: f2ca179bedcfb96eeff35aec2947648a434850c2
+          path: NullMoth
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: laapiece/VirtioGPU
+          ref: d8cfd502984ed91ec5e1a6b8ae193d61f5939967
+          path: VirtioGPU
+          persist-credentials: false
+      - name: Check patches, SDK and frame copy
+        run: |
+          xcodebuild -version
+          sdk=$(xcrun --sdk macosx --show-sdk-path)
+          test -f "$sdk/System/Library/Frameworks/Kernel.framework/Headers/IOKit/graphics/IOFramebuffer.h"
+          for repo in NullMoth VirtioGPU; do
+            git -C "$repo" apply --check "$PWD/$repo.patch"
+            git -C "$repo" apply "$PWD/$repo.patch"
+          done
+          xcrun clang++ -std=c++17 -O2 test-phase1.cpp -o "$RUNNER_TEMP/test-phase1"
+          "$RUNNER_TEMP/test-phase1"
+      - name: NVIDIA 620.70.06
+        if: inputs.target == 'all'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: NVIDIA/open-gpu-kernel-modules
+          ref: e6a2e01579fbbd1ca2ed43fef2ee2589e9bd8bd9
+          path: nvidia-src
+          persist-credentials: false
+      - name: Prepare Darwin headers and build x86_64 kexts
+        run: |
+          set -eo pipefail
+          bash ci-build.sh "$TARGET" 2>&1 | tee phase1.log
+      - name: Save verified unsigned bundles
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: A16-${{ inputs.target }}-x86_64-unsigned
+          path: phase1.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+      - name: Save compiler diagnostics
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: A16-build-logs
+          path: |
+            phase1.log
+            phase1-build.*/**/*.err
+          if-no-files-found: ignore
+          retention-days: 7

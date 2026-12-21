@@ -1,0 +1,11 @@
+# A16 与 VirtIO 显示实验
+
+在 PVE 的 macOS 虚拟机内尝试用单颗 NVIDIA A16 渲染，由 VirtIO 2D 输出 2560×1440 画面，目标 60 Hz。这里保存实验补丁和手动构建流程。尚未实机验证。
+
+在 Actions → A16 Phase 1 → Run workflow 手动选择 all 或 panel。all 构建三个组件，包含两个版本的 NVAccel。panel 只构建 NMGopFB，适合定位输出模块的编译问题。工作流锁定上游提交和 Xcode 16.4，在 macos-15 上交叉编译 x86_64，若 runner 移除该版本需更新 DEVELOPER_DIR。
+
+成功时从 Artifacts 下载 unsigned 压缩包，解压后执行 `tar -xzf phase1.tar.gz`，用 `shasum -a 256 -c SHA256SUMS` 核验。编译错误见 A16-build-logs 和工作流日志。产物保存 7 天。仅执行手动构建，未配置发布、签名、安装或远程部署。
+
+这些是实验组件，需配套 NullMoth v3.4.1。编译通过不代表能加载、识别 A16 或达到 2K60。详见 PHASE1.md。
+
+上游 [NullMoth](https://github.com/nullmoth/nvidia-macos-driver) 对应代码受 PolyForm Noncommercial 1.0.0 约束。Required Notice: Copyright (c) 2026 NullMoth Systems (https://nullmothsystems.com)。[VirtioGPU](https://github.com/laapiece/VirtioGPU) 采用 MIT 许可。详见 [licenses](licenses)。

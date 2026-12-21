@@ -1,0 +1,91 @@
+// Host test for the real copy and worker code. Mock only IOKit and the device.
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <cstdio>
+#include <vector>
+#include "NullMoth/kexts/NVRM/accel/nm_virtio_frame.h"
+#define NMV_HOST_TEST
+using IOByteCount = size_t;
+using thread_call_param_t = void *;
+constexpr int kernel_task=0, kIOMemoryPhysicallyContiguous=1, kIODirectionInOut=2,
+    kIOMemoryMapperNone=4, kIOReturnSuccess=0, THREAD_CALL_PRIORITY_KERNEL=0,
+    THREAD_CALL_OPTIONS_ONCE=1, VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM=2;
+constexpr bool kOSBooleanTrue=true;
+static void IOLog(const char *) {}
+static unsigned guards=0;
+static void nvrm_guard_display_up(const char *) { ++guards; }
+#ifdef _WIN32
+static void bzero(void *p,size_t n) { memset(p,0,n); }
+#endif
+struct IOService { void setProperty(const char *, uint64_t, int=0) {} };
+struct IOPCIDevice {};
+struct IOLock { bool held=false; };
+static IOLock *IOLockAlloc() { return new IOLock; }
+static void IOLockFree(IOLock *p) { assert(!p->held); delete p; }
+static void IOLockLock(IOLock *p) { assert(!p->held); p->held=true; }
+static void IOLockUnlock(IOLock *p) { assert(p->held); p->held=false; }
+static void IOSleep(int) {}
+struct Call { void (*fn)(void *,void *); void *arg; };
+using thread_call_t=Call *;
+static Call *thread_call_allocate_with_options(void (*fn)(void *,void *),void *p,int,int) { return new Call{fn,p}; }
+static void thread_call_enter(Call *c) { c->fn(c->arg,nullptr); }
+static void thread_call_cancel(Call *) {}
+static bool thread_call_free(Call *c) { delete c; return true; }
+struct IOBufferMemoryDescriptor {
+    std::vector<unsigned> mem;
+    static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(int,int,unsigned n,uint64_t) {
+        return new IOBufferMemoryDescriptor{std::vector<unsigned>(n/4)};
+    }
+    int prepare() { return 0; }
+    void complete() {}
+    void release() { delete this; }
+    uint64_t getPhysicalSegment(int, size_t *n, int) { if(n) *n=mem.size()*4; return 4096; }
+    void *getBytesNoCopy() { return mem.data(); }
+};
+static unsigned transfers=0,flushes=0,last=0;
+static bool fail=false;
+struct VirtioGPUDevice {
+    IOBufferMemoryDescriptor *buf=nullptr;
+    void free() { buf=nullptr; }
+    bool init(IOPCIDevice *) { return true; }
+    int getNumScanouts() { return 1; }
+    bool createResource2D(int i,int f,unsigned w,unsigned h) { return i==1 && f==2 && w==2560 && h==1440; }
+    bool attachBacking(int i, IOBufferMemoryDescriptor *b,unsigned n) { buf=b; return i==1 && n==14745600; }
+    bool setScanout(int s,int i,unsigned w,unsigned h) { return !s && i==1 && buf && w==2560 && h==1440; }
+    bool transferToHost(int i,unsigned w,unsigned h) {
+        assert(transfers==flushes && i==1 && w==2560 && h==1440);
+        ++transfers; last=buf->mem.back(); return !fail;
+    }
+    bool flushResource(int i,unsigned w,unsigned h) { ++flushes; return i==1 && transfers==flushes && w==2560 && h==1440; }
+};
+#include "VirtioGPU/src/NMScanout.hpp"
+int main() {
+    constexpr unsigned w=2560,h=1440,p=w+16;
+    std::vector<unsigned> src(2*p*h), dst(w*h+2,77);
+    for(unsigned y=0;y<h;y++) for(unsigned x=0;x<w;x++) src[y*p+x]=y*w+x;
+    NMVFrame f{src.data(),w,h,p*4,NV_IOP_FMT_BGRA};
+    assert(nmvCopy(dst.data()+1,w,h,f));
+    for(unsigned i=0;i<w*h;i++) assert(dst[1+i]==i);
+    assert(dst.front()==77 && dst.back()==77);
+    assert(nmvMode(1920,1080) && !nmvMode(3840,2160));
+    for(unsigned i=0;i<16;i++) assert(nmvHead(i&1,(i&2)?4:0,i&4,i&8)==(i==15));
+    auto bad=f; bad.pitch=w*4-4; assert(!nmvCopy(dst.data(),w,h,bad));
+    bad.pitch=p*4+1; assert(!nmvCopy(dst.data(),w,h,bad));
+    bad=f; bad.format=0; assert(!nmvCopy(dst.data(),w,h,bad));
+    assert(!nmvCopy(dst.data(),1920,1080,f));
+    IOService owner; IOPCIDevice pci; NMScanout output;
+    assert(output.start(&owner,&pci,w,h));
+    output.tick(); assert(flushes==1 && !guards);
+    assert(output.present(f)); src[(h-1)*p+w-1]=42; assert(output.present(f));
+    src[(h-1)*p+w-1]=43; output.tick(); output.tick();
+    assert(last==42 && guards==1 && flushes==2);
+    f.format=NV_IOP_FMT_L10R; src[(h-1)*p+w-1]=1023u<<20;
+    assert(output.present(f)); output.tick(); assert(last==0xffff0000);
+    f.format=NV_IOP_FMT_RGHA; f.pitch*=2; src[2*((h-1)*p+w-1)]=0x3c000000;
+    assert(output.present(f)); output.tick(); assert(last==0xff00ff00 && guards==1);
+    fail=true; assert(output.present(f)); output.tick(); output.tick();
+    assert(!output.present(f) && transfers==5 && flushes==4);
+    output.stop(); assert(!output.present(f));
+    puts("PASS: 1440p stride/guards, formats, routing, latest frame, idle, transfer failure and stop");
+}

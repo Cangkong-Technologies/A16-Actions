@@ -1,0 +1,525 @@
+diff --git a/build/build_rm620.sh b/build/build_rm620.sh
+index c114180..24dbd5e 100644
+--- a/build/build_rm620.sh
++++ b/build/build_rm620.sh
+@@ -65,6 +65,11 @@ for l in sys.stdin:
+     l = l.replace(" -mcmodel=kernel", "").replace(" -fno-pic", "")
+     print(l)' > "$O/compile_cmds.sh"
+ n=$(wc -l < "$O/compile_cmds.sh"); echo "compile commands: $n"
++# NVAccel only consumes the generated Darwin definitions and headers.
++if [ "${NM_PREPARE_ONLY:-0}" = 1 ]; then
++  [ "$n" -gt 0 ] && grep -q -- '-DNV_DARWIN' "$O/compile_cmds.sh" || exit 3
++  exit 0
++fi
+ rm -rf "$O/.err"; mkdir -p "$O/.err"
+ rm -rf "$B/cmds"; mkdir -p "$B/cmds"; awk -v d="$B/cmds" '{ f = d "/" NR ".sh"; print > f; close(f) }' "$O/compile_cmds.sh"
+ seq 1 "$n" | xargs -P "$JOBS" -I{} bash -c 'bash "'"$B"'/cmds/{}.sh" 2> "'"$O"'/.err/{}.txt" || echo "FAIL {}"' > "$B/fails.txt"
+diff --git a/kexts/NMGopFB/build.sh b/kexts/NMGopFB/build.sh
+index 9ae507f..6bead11 100755
+--- a/kexts/NMGopFB/build.sh
++++ b/kexts/NMGopFB/build.sh
+@@ -16,6 +16,14 @@ CFLAGS=( -arch x86_64 -fapple-kext -mkernel -nostdinc -I"$KHDR" -I"$SRC" -I"$SRC
+   -Wall -Wno-unused-parameter -Wno-inconsistent-missing-override -Wno-unused-function -O2 )
+ NAME=NMGopFB
+ E="$OUT/$NAME.err"
++EXTRA=()
++if [ -n "${NM_VIRTIO_SRC:-}" ]; then
++    CFLAGS+=( -DNM_VIRTIO -iquote "$NM_VIRTIO_SRC" -Wno-deprecated-declarations )
++    for unit in VirtioQueue VirtioGPUDevice; do
++        xcrun clang++ "${CFLAGS[@]}" -c "$NM_VIRTIO_SRC/$unit.cpp" -o "$OUT/$unit.o" || exit 1
++        EXTRA+=( "$OUT/$unit.o" )
++    done
++fi
+ xcrun clang++ "${CFLAGS[@]}" -c "$SRC/gopfb.cpp" -o "$OUT/$NAME.o" 2> "$E"
+ rc=$?
+ if [ $rc -ne 0 ]; then
+@@ -28,11 +36,15 @@ bash "$SRC/../../build/warn_ceiling.sh" nmgopfb "$(grep -c ": warning:" "$E")" "
+ K="$OUT/$NAME.kext"
+ mkdir -p "$K/Contents/MacOS"
+ xcrun clang++ -arch x86_64 -mmacosx-version-min="$MIN" -fapple-kext -nostdlib \
+-    -Xlinker -kext -lkmodc++ -lkmod -lcc_kext "$OUT/$NAME.o" -o "$K/Contents/MacOS/$NAME" 2> "$OUT/$NAME.link.err"
++    -Xlinker -kext -lkmodc++ -lkmod -lcc_kext "$OUT/$NAME.o" ${EXTRA[@]+"${EXTRA[@]}"} -o "$K/Contents/MacOS/$NAME" 2> "$OUT/$NAME.link.err"
+ lrc=$?
+ if [ $lrc -ne 0 ]; then echo "LINK FAILED (rc=$lrc)"; head -12 "$OUT/$NAME.link.err"; exit 1; fi
+ bash "$SRC/../../build/warn_ceiling.sh" nmgopfb-link "$(grep -c 'warning' "$OUT/$NAME.link.err")" "$OUT/$NAME.link.err" || exit 4
+-cp "$SRC/Info.plist" "$K/Contents/Info.plist"
++cp "$SRC/Info.plist" "$K/Contents/Info.plist" || exit 1
++if [ -n "${NM_VIRTIO_SRC:-}" ]; then
++    /usr/libexec/PlistBuddy -c "Set :IOKitPersonalities:NMGopFB-AMD:IOPCIMatch 0x10501af4" "$K/Contents/Info.plist" || exit 1
++    cp "$NM_VIRTIO_SRC/../LICENSE" "$K/Contents/VirtioGPU-LICENSE" || exit 1
++fi
+ echo "$(shasum -a 256 "$K/Contents/MacOS/$NAME" | cut -c1-16)  $(stat -f %z "$K/Contents/MacOS/$NAME") B"
+ echo "kmod_info:    $(nm "$K/Contents/MacOS/$NAME" | grep -c "_kmod_info")"
+ echo "metaclasses:  $(nm "$K/Contents/MacOS/$NAME" | grep -c "gMetaClass")"
+diff --git a/kexts/NMGopFB/gopfb.cpp b/kexts/NMGopFB/gopfb.cpp
+index c60ab9f..d8e7c2c 100644
+--- a/kexts/NMGopFB/gopfb.cpp
++++ b/kexts/NMGopFB/gopfb.cpp
+@@ -36,6 +36,12 @@
+ #include "nm_hybrid.h"
+ #include "nm_hybrid_abi.h"
+ #include "nm_gopfb.h"
++#ifdef NM_VIRTIO
++#include <kern/thread.h>
++#include "../NVRM/nvrm_off.h"
++#include "nm_virtio_frame.h"
++#include "NMScanout.hpp"
++#endif
+ 
+ #define GFBLOG(fmt, ...) IOLog("NMGopFB: " fmt "\n", ##__VA_ARGS__)
+ 
+@@ -64,6 +70,9 @@ IOPMPowerState kPowerStates[2] = {
+ class NMGopFB : public IOFramebuffer {
+     OSDeclareDefaultStructors(NMGopFB)
+     IOMemoryMap *fSurfMap = nullptr;   // write-combined CPU view of the firmware framebuffer (NVIDIA frames land here)
++#ifdef NM_VIRTIO
++    NMScanout fOutput;
++#endif
+     struct Irq { IOFBInterruptProc proc = nullptr; OSObject *target = nullptr; void *ref = nullptr; };
+     Irq fVbl, fConnect;
+     thread_call_t fVblTimer = nullptr;
+@@ -79,6 +88,9 @@ class NMGopFB : public IOFramebuffer {
+     static void vblFire(thread_call_param_t p0, thread_call_param_t) {
+         NMGopFB *me = (NMGopFB *)p0;
+         if (me->fStopping) return;
++#ifdef NM_VIRTIO
++        me->fOutput.tick();
++#endif
+         if (me->fVbl.proc) me->fVbl.proc(me->fVbl.target, me->fVbl.ref);
+         uint64_t period; nanoseconds_to_absolutetime(kFrameNs, &period);
+         uint64_t now = mach_absolute_time();
+@@ -86,7 +98,7 @@ class NMGopFB : public IOFramebuffer {
+         thread_call_enter_delayed(me->fVblTimer, me->fVblNext);
+     }
+     void armVbl() {
+-        fVblTimer = thread_call_allocate(vblFire, this);
++        if (!fVblTimer) fVblTimer = thread_call_allocate(vblFire, this);
+         if (fVblTimer) { uint64_t d; clock_interval_to_deadline((uint32_t)(kFrameNs / 1000), kMicrosecondScale, &d); fVblNext = d; thread_call_enter_delayed(fVblTimer, d); }
+         GFBLOG("vbl timer %s", fVblTimer ? "armed (60 Hz)" : "ALLOCATE FAILED");
+     }
+@@ -180,6 +192,13 @@ IOService *NMGopFB::probe(IOService *provider, SInt32 *score)
+     fHyLevel = nmh_level_parse(present, lv);
+     if (!fHyLevel) return nullptr;
+     const uint16_t ven = pci->configRead16(kIOPCIConfigVendorID), dev = pci->configRead16(kIOPCIConfigDeviceID);
++#ifdef NM_VIRTIO
++    int enabled = 0;
++    if (ven != VIRTIO_PCI_VENDOR_ID || dev != VIRTIO_PCI_DEVICE_ID_GPU ||
++        fHyLevel != NMH_COPY || nvrm_driver_off() ||
++        !PE_parse_boot_argn("nmvirtio", &enabled, sizeof enabled) || enabled != 1) return nullptr;
++    return IOFramebuffer::probe(provider, score);
++#else
+     // the AMD / Intel test driver (NMXGPU) drives the whole GPU, display included, when it is installed
+     int nmx = 0;
+     if (OSDictionary *m = IOService::serviceMatching("NMXGPU")) {
+@@ -196,6 +215,7 @@ IOService *NMGopFB::probe(IOService *provider, SInt32 *score)
+     }
+     GFBLOG("%04x:%04x selected (hybrid level %d)", ven, dev, fHyLevel);
+     return IOFramebuffer::probe(provider, score);
++#endif
+ }
+ 
+ // Finds the firmware framebuffer, checks it against this GPU's BARs and maps it write-combined.
+@@ -232,14 +252,36 @@ bool NMGopFB::start(IOService *provider)
+ {
+     IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
+     if (!pci) return false;
++#ifdef NM_VIRTIO
++    int small = 0;
++    PE_parse_boot_argn("nmv1080", &small, sizeof small);
++    fWidth = small ? 1920 : 2560; fHeight = small ? 1080 : 1440; fRowBytes = 4 * fWidth;
++    fVblTimer = thread_call_allocate(vblFire, this);
++    if (!fVblTimer) return false;
++    if (!fOutput.start(this, pci, fWidth, fHeight)) {
++        GFBLOG("virtio init failed (allocation, transport or scanout)");
++        thread_call_free(fVblTimer); fVblTimer = nullptr;
++        fOutput.stop();
++        return false;
++    }
++    fPhys = fOutput.address();
++    setProperty(NMV_PROPERTY, kOSBooleanTrue);
++#else
+     pci->setMemoryEnable(true);
+     if (!adoptFirmwareFramebuffer(pci)) return false;
++#endif
+     // Head 4 of the NVIDIA accelerator: WindowServer composites this panel on the NVIDIA card and the display pipe copies
+     // each frame into the mapping. Set before IOFramebuffer::start: start() attaches the shared controller only when the
+     // dependent ID already exists, and the power change registerPowerDriver() queues needs that controller.
+     setProperty("IOFBDependentID", 0x4E56524D00000001ull, 64);
+     setProperty("IOFBDependentIndex", 4ull, 32);
+-    if (!IOFramebuffer::start(provider)) { OSSafeReleaseNULL(fSurfMap); return false; }
++    if (!IOFramebuffer::start(provider)) {
++#ifdef NM_VIRTIO
++        thread_call_free(fVblTimer); fVblTimer = nullptr;
++        fOutput.stop();
++#endif
++        OSSafeReleaseNULL(fSurfMap); return false;
++    }
+     GFBLOG("hybrid: provider NMGopFB %ux%u pitch %u level %d (CPU-mapped scanout, no VRAM)", fWidth, fHeight, fRowBytes, fHyLevel);
+     setProperty("NMGopFBHybridLevel", (unsigned long long)fHyLevel, 32);
+     setProperty("built-in", kOSBooleanTrue);
+@@ -253,6 +295,9 @@ void NMGopFB::stop(IOService *provider)
+ {
+     fStopping = true;
+     if (fVblTimer) { thread_call_cancel(fVblTimer); while (!thread_call_free(fVblTimer)) { thread_call_cancel(fVblTimer); IOSleep(5); } fVblTimer = nullptr; }
++#ifdef NM_VIRTIO
++    fOutput.stop();
++#endif
+     OSSafeReleaseNULL(fSurfMap);
+     IOFramebuffer::stop(provider);
+ }
+@@ -289,6 +334,12 @@ IOReturn NMGopFB::getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPix
+ // refused with a reason, so the accelerator copies.
+ IOReturn NMGopFB::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4)
+ {
++#ifdef NM_VIRTIO
++    if (fn && fn->isEqualTo(NMV_PRESENT)) {
++        if (!p1 || fStopping) return kIOReturnNotReady;
++        return fOutput.present(*static_cast<const NMVFrame *>(p1)) ? kIOReturnSuccess : kIOReturnBadArgument;
++    }
++#endif
+     if (fn && fn->isEqualTo(NMH_FN_IMPORT)) {
+         NMHybridReq *q = (NMHybridReq *)p1;
+         if (!q || q->version != NMH_ABI_VERSION) return kIOReturnBadArgument;
+@@ -299,8 +350,13 @@ IOReturn NMGopFB::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1,
+     if (fn && fn->isEqualTo(NVRM_VRAM_FN_SCANOUT)) {
+         NVRMVramRequest *r = (NVRMVramRequest *)p1;
+         if (!r || r->version != NVRM_VRAM_ABI_VERSION) return kIOReturnBadArgument;
++#ifdef NM_VIRTIO
++        if (fStopping || !fOutput.pixels()) return kIOReturnNotReady;
++        r->kva = fOutput.pixels();
++#else
+         if (!fSurfMap) return kIOReturnNotReady;
+         r->kva = (void *)fSurfMap->getVirtualAddress();
++#endif
+         r->phys = 0; r->actualSize = 0;
+         r->width = fWidth; r->height = fHeight; r->pitch = fRowBytes;
+         return kIOReturnSuccess;
+diff --git a/kexts/NVRM/accel/nm_virtio_frame.h b/kexts/NVRM/accel/nm_virtio_frame.h
+new file mode 100644
+index 0000000..2d4b7f7
+--- /dev/null
++++ b/kexts/NVRM/accel/nm_virtio_frame.h
+@@ -0,0 +1,32 @@
++// Phase 1: synchronous CPU copy. The source is borrowed only until the call returns.
++#pragma once
++#include "nv_iop_pixel.h"
++
++#define NMV_PRESENT "nmVirtioPresentV1"
++#define NMV_PROPERTY "NMVirtioOutputV1"
++struct NMVFrame {
++    const volatile unsigned *pixels;
++    unsigned width, height, pitch, format;
++};
++
++static inline bool nmvMode(unsigned w, unsigned h)
++{
++    return (w == 2560 && h == 1440) || (w == 1920 && h == 1080);
++}
++
++static inline bool nmvCopy(unsigned *dst, unsigned w, unsigned h, const NMVFrame &f)
++{
++    if (!dst || !f.pixels || !nmvMode(w, h) || f.width != w || f.height != h ||
++        (f.pitch & 3) || f.pitch < w * NV_IOP_BYTES_PER_PIXEL(f.format) ||
++        f.pitch > 16384u * 8u) return false;
++    // NVAccel already checked source descriptor length and waited for the surface.
++    for (unsigned y = 0; y < h; ++y)
++        if (nv_iop_convert_row(dst + y * w, f.pixels + y * (f.pitch / 4), w, f.format, 0))
++            return false;
++    return true;
++}
++
++static inline bool nmvHead(bool copy, unsigned index, bool gop, bool marked)
++{
++    return copy && index == 4 && gop && marked;
++}
+diff --git a/kexts/NVRM/accel/nvrm-accel.cpp b/kexts/NVRM/accel/nvrm-accel.cpp
+index 7e3ddbc..a0947c2 100644
+--- a/kexts/NVRM/accel/nvrm-accel.cpp
++++ b/kexts/NVRM/accel/nvrm-accel.cpp
+@@ -90,6 +90,7 @@ static bool nvaccel_verbose() { static int v = -1; if (v < 0) { int x = 0; v = P
+ #include "nv_iop_pixel.h"
+ #include "nm_hybrid.h"
+ #include "nm_hybrid_abi.h"
++#include "nm_virtio_frame.h"
+ #include "nm_hybrid_p2p.h"
+ 
+ // ---- GPU core temperature, published into PerformanceStatistics -------------
+@@ -397,6 +398,22 @@ public:
+     // this accelerator's NVRM service: with nvmultigpu=1 the NVRM that is a client of the same PCI device, else the first NVRM
+     IOService *locateNVRM();
+     IOService *fFB = nullptr;
++    IOService *volatile fRender = nullptr;
++    IONotifier *fRenderNote = nullptr;
++    IOService *memoryProvider() const { return fFB ? fFB : fRender; }
++    // Auto-go watches the published mask. Mark the virtual panel ready only
++    // after both services exist, regardless of their publication order.
++    void markVirtioReady() {
++        if (fRender && hasVirtioPanel()) OSBitOrAtomic(0x10u, &gNvHeadsPublished);
++    }
++    static bool renderPublished(void *target, void *, IOService *service, IONotifier *) {
++        auto *me = static_cast<NVAccel *>(target);
++        if (!me || !service) return true;
++        service->retain();
++        if (!OSCompareAndSwapPtr(nullptr, service, (void *volatile *)&me->fRender)) service->release();
++        me->markVirtioReady();
++        return true;
++    }
+     IOService *volatile fFBs[kNvMaxFB] = {};
+     unsigned fFBRegistered = 0;
+     IOLock *fRegLock = nullptr;
+@@ -412,7 +429,10 @@ public:
+         if (idx >= kNvMaxFB) what = "OUT OF RANGE -- this head will get no pipe";
+         else {
+             newService->retain();
+-            if (OSCompareAndSwapPtr(nullptr, newService, (void *volatile *)&me->fFBs[idx])) OSBitOrAtomic(1u << idx, &gNvHeadsPublished);
++            if (OSCompareAndSwapPtr(nullptr, newService, (void *volatile *)&me->fFBs[idx])) {
++                if (idx == 4 && me->hasVirtioPanel()) me->markVirtioReady();
++                else OSBitOrAtomic(1u << idx, &gNvHeadsPublished);
++            }
+             else { newService->release(); what = "DUPLICATE -- the first one keeps the slot"; }
+         }
+         newService->retain();
+@@ -561,6 +581,11 @@ public:
+             char owner[64] = "none found";
+             bool other = false;
+             headlessDisplayOwner(owner, sizeof owner, &other);
++            if (me->hasVirtioPanel()) {
++                // Never switch WindowServer to the apps-only path on a late arm.
++                if (me->fRegLock) IOLockUnlock(me->fRegLock);
++                return;
++            }
+             const bool early = other && headlessNoDisplayHere();
+             if (!early && me->fHeadlessWaited < me->fHeadlessDeadlineSec) {
+                 uint64_t when = 0;
+@@ -633,7 +658,14 @@ public:
+                  when, i, *(const volatile uint8_t *)(p + 0x298), *(const volatile uint8_t *)(p + 0x282));
+         }
+     }
++    // A VirtIO panel is a display pipe, never a provider of NVIDIA VRAM or RM handles.
++    bool hasVirtioPanel() const {
++        IOService *panel = fFBs[4];
++        return panel && nmvHead(gNmHybrid == NMH_COPY, 4, panel->metaCast("NMGopFB") != nullptr,
++                                panel->getProperty(NMV_PROPERTY) == kOSBooleanTrue);
++    }
+     unsigned registerPendingLocked(const char *why) {
++        const bool usePanel = gNvIgpu || hasVirtioPanel();
+         unsigned added = 0;
+         for (unsigned i = 0; i < kNvMaxFB; i++) {
+             IOService *fb = fFBs[i];
+@@ -641,14 +673,14 @@ public:
+                 // The Intel panel (index 4, NMIntelFB) does not wait for NVIDIA heads that never publish: a machine with one
+                 // monitor publishes only head 0, and the walk stopped there, so the Intel head got no pipe (measured,
+                 // published 0x11 registered 0x1). Pipes are found by their framebuffer pointer, not their number.
+-                if (gNvIgpu && i < 4 && ((gNvHeadsPublished >> 4) & 1)) { i = 3; continue; }
++                if (usePanel && i < 4 && ((gNvHeadsPublished >> 4) & 1)) { i = 3; continue; }
+                 if (gNvHeadsPublished >> i)
+                     ALOG("  %s: index %u has not published (published 0x%x): stopping, so no head above it gets a pipe "
+                          "this walk", why, i, gNvHeadsPublished);
+                 break;
+             }
+             if (fFBRegistered & (1u << i)) continue;
+-            if (i == 4 && !gNvIgpu) break;   // the Intel panel waits for debug.nvaccel_igpu=1
++            if (i == 4 && !usePanel) break;   // the Intel panel waits for debug.nvaccel_igpu=1
+             unsigned b = fDM->getFramebufferCount();
+             ALOG("  %s: calling found_framebuffer(%s index %u) -- count before %u", why, fb->getName(), i, b);
+             fDM->found_framebuffer((IOFramebuffer *)fb);
+@@ -704,7 +736,7 @@ public:
+     }
+     bool registerFramebufferLocked(int how) {
+         if (!fDM) { ALOG("registerFramebuffer(%d): no display machine", how); return false; }
+-        if (!fFB) { ALOG("registerFramebuffer(%d): no framebuffer has published yet", how); return false; }
++        if (!fFB && !(hasVirtioPanel() && fRender)) { ALOG("registerFramebuffer(%d): no framebuffer has published yet", how); return false; }
+         unsigned before = fDM->getFramebufferCount();
+         ALOG("registerFramebuffer(%d): framebuffer count before = %u", how, before);
+         if (how == 2) {
+@@ -720,12 +752,13 @@ public:
+     }
+     const OSSymbol *fSymAlloc = nullptr, *fSymFree = nullptr;
+     IOReturn askFramebufferForVram(struct NVRMVramRequest *r, bool alloc) {
+-        if (!fFB) return kIOReturnNotAttached;
++        IOService *mem = memoryProvider();
++        if (!mem) return kIOReturnNotAttached;
+         if (!fSymAlloc) fSymAlloc = OSSymbol::withCStringNoCopy(NVRM_VRAM_FN_ALLOC);
+         if (!fSymFree)  fSymFree  = OSSymbol::withCStringNoCopy(NVRM_VRAM_FN_FREE);
+         const OSSymbol *fn = alloc ? fSymAlloc : fSymFree;
+         if (!fn) return kIOReturnNoMemory;
+-        return fFB->callPlatformFunction(fn, false, r, nullptr, nullptr, nullptr);
++        return mem->callPlatformFunction(fn, false, r, nullptr, nullptr, nullptr);
+     }
+     IOReturn askFramebufferForScanout(struct NVRMVramRequest *r, IOService *fb = nullptr) {
+         if (!fb) fb = fFB;
+@@ -936,12 +969,17 @@ public:
+                     im->release();
+                     ALOG("watching for an Intel built-in panel (NMIntelFB) -> notifier %p", fIntelNote);
+                 }
++                // Read nmhybrid before installing its publish notification.
++                nvaccelInstallSysctl();
++                if (gNmHybrid == NMH_COPY) if (OSDictionary *rm = serviceMatching("NMVirtioRender")) {
++                    fRenderNote = addMatchingNotification(gIOFirstPublishNotification, rm, &NVAccel::renderPublished, this, nullptr, 0);
++                    rm->release();
++                }
+                 if (gNmHybrid) if (OSDictionary *gm = serviceMatching("NMGopFB")) {
+                     fGopNote = addMatchingNotification(gIOFirstPublishNotification, gm, &NVAccel::fbPublished, this, nullptr, 0);
+                     gm->release();
+                     ALOG("watching for a firmware-framebuffer panel (NMGopFB) -> notifier %p", fGopNote);
+                 }
+-                nvaccelInstallSysctl();
+                 if (getProperty("MetalPluginName")) {
+                     OSObject *mp = getProperty("MetalPluginName"); if (mp) mp->retain();
+                     fMetalPlugin = mp;
+@@ -1529,7 +1567,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
+         // a frame of one flat colour, held back: the previous picture stays (nmflatskip)
+         OSAddAtomic64(1, &gCntFlatHeld);
+         return kIOReturnSuccess;
+-    } else if (s && nvAccelIopFlip(fb, head, s, this)) {
++    } else if (s && !(head == 4 && a->hasVirtioPanel()) && nvAccelIopFlip(fb, head, s, this)) {
+         OSAddAtomic64(1, &gCntIopSrcSurf); OSAddAtomic64(1, &gCntIopOk); OSAddAtomic64(1, &gCntIopOkHead[head]);
+         return kIOReturnSuccess;
+     } else if (s && gNmHybrid >= NMH_DMA && nvAccelHybridDma(this, fb, head, s)) {
+@@ -1584,7 +1622,16 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
+     if (gNmHybrid >= NMH_OWNED && !q.phys && !fb->metaCast("NVRMNVDAFramebuffer") && !dst30
+         && (srcFmt == NV_IOP_FMT_BGRA || srcFmt == NV_IOP_FMT_L10R))
+         ownedDone = nvAccelHybridOwned(fb, head, src, w, h, pitch, from10, q.pitch);
+-    if (ownedDone) {
++    if (head == 4 && a->hasVirtioPanel()) {
++        NMVFrame frame = { src, w, h, pitch, srcFmt };
++        const OSSymbol *fn = OSSymbol::withCStringNoCopy(NMV_PRESENT);
++        if (!fn) return kIOReturnNoMemory;
++        IOReturn sent = fb->callPlatformFunction(fn, false, &frame, nullptr, nullptr, nullptr);
++        fn->release();
++        if (sent != kIOReturnSuccess) return sent;
++        OSAddAtomic64(1, &gCntHyFrames);
++        OSAddAtomic64((SInt64)w * h, &gCntHyWords);
++    } else if (ownedDone) {
+         OSAddAtomic64(1, &gCntHyOwned);
+     } else if (gNmHybrid >= NMH_COPY && !q.phys && !fb->metaCast("NVRMNVDAFramebuffer") && !dst30
+         && (srcFmt == NV_IOP_FMT_BGRA || srcFmt == NV_IOP_FMT_L10R)) {
+@@ -1935,7 +1982,8 @@ static bool nvAccelRmHandles(NVAccel *owner, struct NVRMRmHandles *out)
+             ALOG("nvAccelRmHandles: no NVAccel instance yet -- too early"); }
+         return false;
+     }
+-    if (!a->fFB) {
++    IOService *mem = a->memoryProvider();
++    if (!mem) {
+         if (nvRmHandlesLogged < 8) { nvRmHandlesLogged++;
+             ALOG("nvAccelRmHandles: no framebuffer has published yet -- will retry"); }
+         return false;
+@@ -1949,7 +1997,7 @@ static bool nvAccelRmHandles(NVAccel *owner, struct NVRMRmHandles *out)
+     struct NVRMRmHandles h;
+     nvAccelZero(&h, sizeof h);
+     h.version = NVRM_GPUVA_ABI_VERSION;
+-    IOReturn r = a->fFB->callPlatformFunction(sym, false, &h, nullptr, nullptr, nullptr);
++    IOReturn r = mem->callPlatformFunction(sym, false, &h, nullptr, nullptr, nullptr);
+     sym->release();
+     if (r != kIOReturnSuccess || !h.kapiDevice) {
+         if (nvRmHandlesLogged < 8) { nvRmHandlesLogged++;
+diff --git a/kexts/NVRMFB/fb/Info.plist b/kexts/NVRMFB/fb/Info.plist
+index 8110d28..73cc9b9 100644
+--- a/kexts/NVRMFB/fb/Info.plist
++++ b/kexts/NVRMFB/fb/Info.plist
+@@ -21,6 +21,13 @@
+ 	</dict>
+ 	<key>IOKitPersonalities</key>
+ 	<dict>
++		<key>NMVirtioRender</key>
++		<dict>
++			<key>CFBundleIdentifier</key><string>com.nullmoth.NVRMFB</string>
++			<key>IOClass</key><string>NMVirtioRender</string>
++			<key>IOProviderClass</key><string>NVRMDisplay</string>
++			<key>IOProbeScore</key><integer>2000</integer>
++		</dict>
+ 		<key>NVRMFB</key>
+ 		<dict>
+ 			<key>CFBundleIdentifier</key><string>com.nullmoth.NVRMFB</string>
+diff --git a/kexts/NVRMFB/fb/nvrm-fb.cpp b/kexts/NVRMFB/fb/nvrm-fb.cpp
+index 6b831e1..1f47b12 100644
+--- a/kexts/NVRMFB/fb/nvrm-fb.cpp
++++ b/kexts/NVRMFB/fb/nvrm-fb.cpp
+@@ -892,6 +892,7 @@ public:
+ 
+     IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
+                                   void *param1, void *param2, void *param3, void *param4) APPLE_KEXT_OVERRIDE;
++    bool initRenderOnly(IOService *provider);
+     bool     vramGrant(struct NVRMVramRequest *r);
+     bool     vramRelease(struct NVRMVramRequest *r);
+     uint32_t fVramGrantLogged = 0;
+@@ -3244,8 +3245,79 @@ void NVRMNVDAFramebuffer::parseBootArgs()
+     if (gColorBpc || gColorFormat != 3 || gColorRange || gVibrance)
+         FBLOG("colour controls: bpc %d format %d range %d vibrance %d", gColorBpc, gColorFormat, gColorRange, gVibrance);
+ }
++// One passed-through GPU. Keep KAPI memory operations in the original allocator,
++// without publishing a fictitious NVIDIA display or taking display ownership.
++static bool nmvRenderRequested()
++{
++    int mode = 0, enable = 0, fb = 0;
++    return PE_parse_boot_argn("nmvirtio", &enable, sizeof enable) && enable == 1 &&
++        PE_parse_boot_argn("nmhybrid", &mode, sizeof mode) && mode == 1 &&
++        PE_parse_boot_argn("nvfb", &fb, sizeof fb) && fb == 1 &&
++        !PE_parse_boot_argn("-nmgopfboff", nullptr, 0) && !nvrm_driver_off();
++}
++
++bool NVRMNVDAFramebuffer::initRenderOnly(IOService *provider)
++{
++    NVRMDisplayGate gate;
++    if (!gate.valid() || gDev) return false;
++    struct NVRMDisplayPointers ptr = {};
++    ptr.version = NVRM_DISPLAY_PTRS_ABI_VERSION;
++    const OSSymbol *sym = OSSymbol::withCString(NVRM_DISPLAY_PTRS_FN);
++    if (!sym) return false;
++    IOReturn rc = provider->callPlatformFunction(sym, false, &ptr, nullptr, nullptr, nullptr);
++    sym->release();
++    fKms = (struct NvKmsKapiFunctionsTable *)ptr.kapi;
++    fPhysForVa = (nvrm_phys_for_va_t)ptr.physForVa;
++    if (rc != kIOReturnSuccess || !fKms || !fPhysForVa || !fKms->allocateDevice) return false;
++    nvrmDiscoverBar1(provider, &fBarLen, &fBar1Base);
++    if (!fBarLen || !fBar1Base) { FBLOG("NMVirtioRender: BAR1 missing"); return false; }
++    fFlipCacheLock = IOSimpleLockAlloc();
++    if (!fFlipCacheLock) return false;
++    fGpuId = (NvU32)propU64(provider, "gpu-id");
++    struct NvKmsKapiAllocateDeviceParams ap = {};
++    ap.gpuId = fGpuId; ap.privateData = this;
++    ap.eventCallback = [](const struct NvKmsKapiEvent *) {};
++    fDev = fKms->allocateDevice(&ap);
++    if (!fDev) { FBLOG("NMVirtioRender: KAPI allocateDevice failed"); return false; }
++    gDev = fDev;
++    FBLOG("NMVirtioRender: KAPI ready, BAR1 %llu MiB", (unsigned long long)(fBarLen >> 20));
++    return true;
++}
++
++class NMVirtioRender : public IOService {
++    OSDeclareDefaultStructors(NMVirtioRender)
++    NVRMNVDAFramebuffer *memory = nullptr;
++public:
++    IOService *probe(IOService *p, SInt32 *score) override {
++        if (!nmvRenderRequested() || !p || propU64(p, "fb-index") != 0) return nullptr;
++        return IOService::probe(p, score);
++    }
++    bool start(IOService *p) override {
++        if (!IOService::start(p)) return false;
++        memory = OSTypeAlloc(NVRMNVDAFramebuffer);
++        if (!memory || !memory->init(nullptr) || !memory->initRenderOnly(p)) {
++            OSSafeReleaseNULL(memory);
++            IOService::stop(p);
++            return false;
++        }
++        registerService();
++        return true;
++    }
++    IOReturn callPlatformFunction(const OSSymbol *fn, bool wait, void *a, void *b, void *c, void *d) APPLE_KEXT_OVERRIDE {
++        if (fn && (fn->isEqualTo(NVRM_GPUVA_FN_HANDLES) || fn->isEqualTo(NVRM_VRAM_FN_ALLOC) ||
++                   fn->isEqualTo(NVRM_VRAM_FN_FREE))) {
++            if (!memory || isInactive()) return kIOReturnNotReady;
++            return memory->callPlatformFunction(fn, wait, a, b, c, d);
++        }
++        return IOService::callPlatformFunction(fn, wait, a, b, c, d);
++    }
++    void free() override { OSSafeReleaseNULL(memory); IOService::free(); }
++};
++OSDefineMetaClassAndStructors(NMVirtioRender, IOService)
++
+ bool NVRMNVDAFramebuffer::start(IOService *provider)
+ {
++    if (nmvRenderRequested()) return false;
+     { if (nvrm_driver_off()) return false; }
+     {
+         int gate = 0;
