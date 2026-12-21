@@ -15,7 +15,7 @@ index c114180..24dbd5e 100644
  rm -rf "$B/cmds"; mkdir -p "$B/cmds"; awk -v d="$B/cmds" '{ f = d "/" NR ".sh"; print > f; close(f) }' "$O/compile_cmds.sh"
  seq 1 "$n" | xargs -P "$JOBS" -I{} bash -c 'bash "'"$B"'/cmds/{}.sh" 2> "'"$O"'/.err/{}.txt" || echo "FAIL {}"' > "$B/fails.txt"
 diff --git a/kexts/NMGopFB/build.sh b/kexts/NMGopFB/build.sh
-index 9ae507f..18a0058 100755
+index 9ae507f..e172809 100755
 --- a/kexts/NMGopFB/build.sh
 +++ b/kexts/NMGopFB/build.sh
 @@ -16,6 +16,14 @@ CFLAGS=( -arch x86_64 -fapple-kext -mkernel -nostdinc -I"$KHDR" -I"$SRC" -I"$SRC
@@ -33,7 +33,7 @@ index 9ae507f..18a0058 100755
  xcrun clang++ "${CFLAGS[@]}" -c "$SRC/gopfb.cpp" -o "$OUT/$NAME.o" 2> "$E"
  rc=$?
  if [ $rc -ne 0 ]; then
-@@ -28,11 +36,18 @@ bash "$SRC/../../build/warn_ceiling.sh" nmgopfb "$(grep -c ": warning:" "$E")" "
+@@ -28,11 +36,29 @@ bash "$SRC/../../build/warn_ceiling.sh" nmgopfb "$(grep -c ": warning:" "$E")" "
  K="$OUT/$NAME.kext"
  mkdir -p "$K/Contents/MacOS"
  xcrun clang++ -arch x86_64 -mmacosx-version-min="$MIN" -fapple-kext -nostdlib \
@@ -48,6 +48,17 @@ index 9ae507f..18a0058 100755
 +    /usr/libexec/PlistBuddy -c "Set :IOKitPersonalities:NMGopFB-AMD:IOPCIMatch 0x10501af4" "$K/Contents/Info.plist" || exit 1
 +    /usr/libexec/PlistBuddy -c 'Add :OSBundleRequired string Root' "$K/Contents/Info.plist" || exit 1
 +    /usr/libexec/PlistBuddy -c 'Add :IOKitPersonalities:NMGopFB-AMD:IONameMatch string pci1af4,1050' "$K/Contents/Info.plist" || exit 1
++    pl="$K/Contents/Info.plist"
++    pb() { /usr/libexec/PlistBuddy -c "$1" "$pl" || exit 1; }
++    pb 'Copy :IOKitPersonalities:NMGopFB-AMD :IOKitPersonalities:NMVirtioTransport'
++    pb 'Set :IOKitPersonalities:NMVirtioTransport:IOClass NMVirtioTransport'
++    pb 'Set :IOKitPersonalities:NMVirtioTransport:IOProbeScore 61000'
++    pb 'Add :IOKitPersonalities:NMVirtioNub dict'
++    pb 'Add :IOKitPersonalities:NMVirtioNub:CFBundleIdentifier string com.nullmoth.NMGopFB'
++    pb 'Add :IOKitPersonalities:NMVirtioNub:IOProviderClass string NVRMDisplay'
++    pb 'Add :IOKitPersonalities:NMVirtioNub:IOClass string NMGopFB'
++    pb 'Add :IOKitPersonalities:NMVirtioNub:IOMatchCategory string IOFramebuffer'
++    pb 'Add :IOKitPersonalities:NMVirtioNub:IOProbeScore integer 60000'
 +    mkdir -p "$K/Contents/Resources" || exit 1
 +    cp "$NM_VIRTIO_SRC/../LICENSE" "$K/Contents/Resources/VirtioGPU-LICENSE" || exit 1
 +fi
@@ -55,7 +66,7 @@ index 9ae507f..18a0058 100755
  echo "kmod_info:    $(nm "$K/Contents/MacOS/$NAME" | grep -c "_kmod_info")"
  echo "metaclasses:  $(nm "$K/Contents/MacOS/$NAME" | grep -c "gMetaClass")"
 diff --git a/kexts/NMGopFB/gopfb.cpp b/kexts/NMGopFB/gopfb.cpp
-index c60ab9f..65e63b7 100644
+index c60ab9f..75af049 100644
 --- a/kexts/NMGopFB/gopfb.cpp
 +++ b/kexts/NMGopFB/gopfb.cpp
 @@ -36,6 +36,12 @@
@@ -71,17 +82,18 @@ index c60ab9f..65e63b7 100644
  
  #define GFBLOG(fmt, ...) IOLog("NMGopFB: " fmt "\n", ##__VA_ARGS__)
  
-@@ -64,6 +70,9 @@ IOPMPowerState kPowerStates[2] = {
+@@ -64,6 +70,10 @@ IOPMPowerState kPowerStates[2] = {
  class NMGopFB : public IOFramebuffer {
      OSDeclareDefaultStructors(NMGopFB)
      IOMemoryMap *fSurfMap = nullptr;   // write-combined CPU view of the firmware framebuffer (NVIDIA frames land here)
 +#ifdef NM_VIRTIO
 +    NMScanout fOutput;
++    IOPCIDevice *fTransport = nullptr;
 +#endif
      struct Irq { IOFBInterruptProc proc = nullptr; OSObject *target = nullptr; void *ref = nullptr; };
      Irq fVbl, fConnect;
      thread_call_t fVblTimer = nullptr;
-@@ -79,6 +88,9 @@ class NMGopFB : public IOFramebuffer {
+@@ -79,6 +89,9 @@ class NMGopFB : public IOFramebuffer {
      static void vblFire(thread_call_param_t p0, thread_call_param_t) {
          NMGopFB *me = (NMGopFB *)p0;
          if (me->fStopping) return;
@@ -91,7 +103,7 @@ index c60ab9f..65e63b7 100644
          if (me->fVbl.proc) me->fVbl.proc(me->fVbl.target, me->fVbl.ref);
          uint64_t period; nanoseconds_to_absolutetime(kFrameNs, &period);
          uint64_t now = mach_absolute_time();
-@@ -86,7 +98,7 @@ class NMGopFB : public IOFramebuffer {
+@@ -86,7 +99,7 @@ class NMGopFB : public IOFramebuffer {
          thread_call_enter_delayed(me->fVblTimer, me->fVblNext);
      }
      void armVbl() {
@@ -100,7 +112,69 @@ index c60ab9f..65e63b7 100644
          if (fVblTimer) { uint64_t d; clock_interval_to_deadline((uint32_t)(kFrameNs / 1000), kMicrosecondScale, &d); fVblNext = d; thread_call_enter_delayed(fVblTimer, d); }
          GFBLOG("vbl timer %s", fVblTimer ? "armed (60 Hz)" : "ALLOCATE FAILED");
      }
-@@ -180,6 +192,13 @@ IOService *NMGopFB::probe(IOService *provider, SInt32 *score)
+@@ -168,11 +181,61 @@ public:
+ };
+ 
+ OSDefineMetaClassAndStructors(NMGopFB, IOFramebuffer)
++#ifdef NM_VIRTIO
++static bool nmUseNub() {
++    int v = 0;
++    return PE_parse_boot_argn("nmpipe", &v, sizeof v) && v == 1;
++}
++class NMVirtioTransport : public IOService {
++    OSDeclareDefaultStructors(NMVirtioTransport)
++public:
++    IOService *probe(IOService *provider, SInt32 *score) override {
++        int v = 0, h = 0;
++        auto *pci = OSDynamicCast(IOPCIDevice, provider);
++        if (!pci || !nmUseNub() || nvrm_driver_off() || PE_parse_boot_argn("-nmgopfboff", nullptr, 0)
++            || !PE_parse_boot_argn("nmvirtio", &v, sizeof v) || v != 1
++            || !PE_parse_boot_argn("nmhybrid", &h, sizeof h) || h != 1
++            || pci->configRead16(kIOPCIConfigVendorID) != VIRTIO_PCI_VENDOR_ID
++            || pci->configRead16(kIOPCIConfigDeviceID) != VIRTIO_PCI_DEVICE_ID_GPU) return nullptr;
++        return IOService::probe(provider, score);
++    }
++    bool start(IOService *provider) override {
++        if (!IOService::start(provider)) return false;
++        GFBLOG("VirtIO transport reserved");
++        registerService();
++        return true;
++    }
++};
++OSDefineMetaClassAndStructors(NMVirtioTransport, IOService)
++static IOPCIDevice *nmRetainTransportPCI() {
++    auto *m = IOService::serviceMatching("NMVirtioTransport");
++    if (!m) return nullptr;
++    auto *it = IOService::getMatchingServices(m);
++    m->release();
++    if (!it) return nullptr;
++    auto *s = OSDynamicCast(IOService, it->getNextObject());
++    auto *p = s ? OSDynamicCast(IOPCIDevice, s->getProvider()) : nullptr;
++    if (p && !it->getNextObject()) p->retain(); else p = nullptr;
++    it->release();
++    return p;
++}
++#endif
+ 
+ IOService *NMGopFB::probe(IOService *provider, SInt32 *score)
+ {
+     if (version_major != 24 && version_major != 25) return nullptr;   // macOS 15 (Darwin 24) and macOS 26 (Darwin 25) only
+     IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
++#ifdef NM_VIRTIO
++    if (nmUseNub()) {
++        auto *idx = OSDynamicCast(OSNumber, provider->getProperty("fb-index"));
++        int h = 0;
++        if (!provider->metaCast("NVRMDisplay") || !idx || idx->unsigned32BitValue() ||
++            !PE_parse_boot_argn("nmhybrid", &h, sizeof h) || h != 1 || nvrm_driver_off() ||
++            PE_parse_boot_argn("-nmgopfboff", nullptr, 0)) return nullptr;
++        fHyLevel = NMH_COPY;
++        return IOFramebuffer::probe(provider, score);
++    }
++#endif
+     if (!pci) return nullptr;
+     if (PE_parse_boot_argn("-nmgopfboff", nullptr, 0)) { GFBLOG("off by boot-arg"); return nullptr; }
+     // One switch, default off, the same one NMIntelFB and the accelerator read.
+@@ -180,6 +243,13 @@ IOService *NMGopFB::probe(IOService *provider, SInt32 *score)
      fHyLevel = nmh_level_parse(present, lv);
      if (!fHyLevel) return nullptr;
      const uint16_t ven = pci->configRead16(kIOPCIConfigVendorID), dev = pci->configRead16(kIOPCIConfigDeviceID);
@@ -114,7 +188,7 @@ index c60ab9f..65e63b7 100644
      // the AMD / Intel test driver (NMXGPU) drives the whole GPU, display included, when it is installed
      int nmx = 0;
      if (OSDictionary *m = IOService::serviceMatching("NMXGPU")) {
-@@ -196,6 +215,7 @@ IOService *NMGopFB::probe(IOService *provider, SInt32 *score)
+@@ -196,6 +266,7 @@ IOService *NMGopFB::probe(IOService *provider, SInt32 *score)
      }
      GFBLOG("%04x:%04x selected (hybrid level %d)", ven, dev, fHyLevel);
      return IOFramebuffer::probe(provider, score);
@@ -122,20 +196,25 @@ index c60ab9f..65e63b7 100644
  }
  
  // Finds the firmware framebuffer, checks it against this GPU's BARs and maps it write-combined.
-@@ -232,14 +252,41 @@ bool NMGopFB::start(IOService *provider)
+@@ -231,15 +302,47 @@ bool NMGopFB::adoptFirmwareFramebuffer(IOPCIDevice *pci)
+ bool NMGopFB::start(IOService *provider)
  {
      IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
++#ifdef NM_VIRTIO
++    if (nmUseNub()) pci = fTransport = nmRetainTransportPCI();
++#endif
      if (!pci) return false;
 +#ifdef NM_VIRTIO
 +    int small = 0;
 +    PE_parse_boot_argn("nmv1080", &small, sizeof small);
 +    fWidth = small ? 1920 : 2560; fHeight = small ? 1080 : 1440; fRowBytes = 4 * fWidth;
 +    fVblTimer = thread_call_allocate(vblFire, this);
-+    if (!fVblTimer) return false;
++    if (!fVblTimer) { OSSafeReleaseNULL(fTransport); return false; }
 +    if (!fOutput.start(this, pci, fWidth, fHeight)) {
 +        GFBLOG("virtio init failed (allocation, transport or scanout)");
 +        thread_call_free(fVblTimer); fVblTimer = nullptr;
 +        fOutput.stop();
++        OSSafeReleaseNULL(fTransport);
 +        return false;
 +    }
 +    fPhys = fOutput.address();
@@ -159,23 +238,25 @@ index c60ab9f..65e63b7 100644
 +#ifdef NM_VIRTIO
 +        thread_call_free(fVblTimer); fVblTimer = nullptr;
 +        fOutput.stop();
++        OSSafeReleaseNULL(fTransport);
 +#endif
 +        OSSafeReleaseNULL(fSurfMap); return false;
 +    }
      GFBLOG("hybrid: provider NMGopFB %ux%u pitch %u level %d (CPU-mapped scanout, no VRAM)", fWidth, fHeight, fRowBytes, fHyLevel);
      setProperty("NMGopFBHybridLevel", (unsigned long long)fHyLevel, 32);
      setProperty("built-in", kOSBooleanTrue);
-@@ -253,6 +300,9 @@ void NMGopFB::stop(IOService *provider)
+@@ -253,6 +356,10 @@ void NMGopFB::stop(IOService *provider)
  {
      fStopping = true;
      if (fVblTimer) { thread_call_cancel(fVblTimer); while (!thread_call_free(fVblTimer)) { thread_call_cancel(fVblTimer); IOSleep(5); } fVblTimer = nullptr; }
 +#ifdef NM_VIRTIO
 +    fOutput.stop();
++    OSSafeReleaseNULL(fTransport);
 +#endif
      OSSafeReleaseNULL(fSurfMap);
      IOFramebuffer::stop(provider);
  }
-@@ -289,6 +339,12 @@ IOReturn NMGopFB::getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPix
+@@ -289,6 +396,12 @@ IOReturn NMGopFB::getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPix
  // refused with a reason, so the accelerator copies.
  IOReturn NMGopFB::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4)
  {
@@ -188,7 +269,7 @@ index c60ab9f..65e63b7 100644
      if (fn && fn->isEqualTo(NMH_FN_IMPORT)) {
          NMHybridReq *q = (NMHybridReq *)p1;
          if (!q || q->version != NMH_ABI_VERSION) return kIOReturnBadArgument;
-@@ -299,8 +355,13 @@ IOReturn NMGopFB::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1,
+@@ -299,8 +412,13 @@ IOReturn NMGopFB::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1,
      if (fn && fn->isEqualTo(NVRM_VRAM_FN_SCANOUT)) {
          NVRMVramRequest *r = (NVRMVramRequest *)p1;
          if (!r || r->version != NVRM_VRAM_ABI_VERSION) return kIOReturnBadArgument;
