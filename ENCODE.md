@@ -24,6 +24,12 @@ AUTO_VT=1 A16_PATTERN=1 ./a16-vt h264 3600 60 - nv12
 
 ## Sunshine 兼容性实验
 
+实测进展如下，未获得桌面录制权限，未进行 Moonlight 配对。各构建通过本地回环配置短时启动，测试完成后退出。
+
+- [仅移除 LOW_DELAY](https://github.com/Cangkong-Technologies/A16-Actions/actions/runs/50882056550) 后，关闭实验开关时创建 H.264 会话返回 -12902。打开后变成 -12908，并且进程未打印 NVRM 初始化记录。
+- [增加 Metal 初始化](https://github.com/Cangkong-Technologies/A16-Actions/actions/runs/50885127172) 后，日志确认枚举成功。H.264 不再报创建会话失败，随后 FFmpeg 在获取支持的属性字典时返回 -12908，Sunshine 编码器探测未通过。没有启用远程控制。
+- 使用 `A16_QUERY=1 AUTO_VT=1 ./a16-vt h264 60 60` 和对应 HEVC 命令，在同一测试进程对比。VTSessionCopySupportedPropertyDictionary 使用已打开的编码会话，返回 0 且字典非空。VTCopySupportedPropertyDictionaryForEncoder 使用相同的硬件要求、尺寸和编码，返回 -12908 且字典为空。两个会话随后均成功编码 60 帧。下一步应在 [FFmpeg 的 VideoToolbox 编码器](https://github.com/FFmpeg/FFmpeg/blob/master/libavcodec/videotoolboxenc.c) 上验证会话属性查询，仍需验证编码器要求的各个属性。当前 Sunshine 补丁不包含 FFmpeg 改动。
+
 [官方 Intel 版](https://github.com/LizardByte/Sunshine/releases/tag/v2026.914.233613) 的进程已加载 GA10x 编码库，但报告没有屏幕录制授权，且创建 H.264 会话出现 -12902。以下对照不依赖录屏。
 
 ```sh

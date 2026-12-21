@@ -110,6 +110,14 @@ int main(int argc,char**argv){
  if(!VTSessionCopyProperty(enc,K(kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder),NULL,&prop)&&prop)printf("hardware=%d\n",prop==K(kCFBooleanTrue));
  P idkey=dlsym(RTLD_DEFAULT,"kVTCompressionPropertyKey_EncoderID");P id=NULL;
  if(idkey&&!VTSessionCopyProperty(enc,*(P*)idkey,NULL,&id)&&id)CFShow(id);
+ if(getenv("A16_QUERY")){
+  F(int,VTSessionCopySupportedPropertyDictionary,P,P*);LOAD(VTSessionCopySupportedPropertyDictionary);
+  F(int,VTCopySupportedPropertyDictionaryForEncoder,int,int,uint32_t,P,P*,P*);LOAD(VTCopySupportedPropertyDictionaryForEncoder);
+  P supported=NULL,other=NULL;
+  int live=VTSessionCopySupportedPropertyDictionary(enc,&supported);
+  int general=VTCopySupportedPropertyDictionaryForEncoder(2560,1440,hevc?'hvc1':'avc1',spec,NULL,&other);
+  printf("session query=%d dict=%d encoder query=%d dict=%d\n",live,!!supported,general,!!other);
+ }
  int rate=40000000,hz=60;
  printf("properties realtime=%d reorder=%d rate=%d fps=%d\n",VTSessionSetProperty(enc,K(kVTCompressionPropertyKey_RealTime),K(kCFBooleanTrue)),VTSessionSetProperty(enc,K(kVTCompressionPropertyKey_AllowFrameReordering),K(kCFBooleanFalse)),VTSessionSetProperty(enc,K(kVTCompressionPropertyKey_AverageBitRate),CFNumberCreate(NULL,3,&rate)),VTSessionSetProperty(enc,K(kVTCompressionPropertyKey_ExpectedFrameRate),CFNumberCreate(NULL,3,&hz)));
  CHECK(VTCompressionSessionPrepareToEncodeFrames(enc));
