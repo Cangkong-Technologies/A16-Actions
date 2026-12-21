@@ -6,8 +6,9 @@ root=$PWD
 xcrun --sdk macosx --show-sdk-path
 out=$(mktemp -d "$root/phase1-build.XXXXXXXX")
 echo "Output: $out"
+export MACOSX_DEPLOYMENT_TARGET=15.5 MINVER=15.5
 export NM_VIRTIO_SRC="$root/VirtioGPU/src"
-bash NullMoth/kexts/NMGopFB/build.sh "$out/panel" 15.0
+bash NullMoth/kexts/NMGopFB/build.sh "$out/panel" "$MINVER"
 plist="$out/panel/NMGopFB.kext/Contents/Info.plist"
 [[ $(/usr/libexec/PlistBuddy -c 'Print :IOKitPersonalities:NMGopFB-AMD:IOPCIMatch' "$plist") == 0x10501af4 ]]
 [[ ${1:-} != panel ]] || exit 0
