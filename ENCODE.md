@@ -1,0 +1,35 @@
+# A16 硬件编码测试
+
+Sequoia 15.8.4，单颗 A16，NullMoth v3.4.1 用户态插件。测试程序在进程内调用 MTLCopyAllDevices，再通过 VideoToolbox 请求硬件编码，默认指定 NVMTL 的 H.264 或 HEVC 编码器。每个进程只测一个会话。编码耗时从送帧前到回调入口，包含排队。CPU 取测试进程用户和内核时间之和，100% 相当于一个逻辑核。每次只预生成最多 60 帧，循环使用这些不可变缓冲，统计不含准备输入的时间。没有抓取桌面。
+
+```sh
+clang -O2 a16-vt.c -o a16-vt
+./a16-vt h264 60 60 test.h264
+./a16-vt hevc 60 60 test.hevc
+python3 verify-vt.py test.h264 test.hevc
+AUTO_VT=1 A16_PATTERN=1 ./a16-vt h264 3600 60 - nv12
+```
+
+输出文件须为新路径。验证脚本依赖 OpenCV 和 NumPy，可在另一台机器运行。默认 NV12 灰底移动亮条在 Windows 上解码，两种格式各 60 帧，逐帧检查 2560×1440 和 12 条水平采样线的平均亮度轮廓，均符合预期。AUTO_VT=1 允许系统选择硬件编码器。实际回报 hardware=1，以及 com.nvmtl.videoencoder.avc.nvenc 或 com.nvmtl.videoencoder.hevc.nvenc。
+
+| 编码 | 输入 | 帧数 | 帧/秒 | CPU | P50 ms | P95 ms | P99 ms | 超过 16.67 ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| H.264 | NV12 亮条 | 1800 | 60.01 | 78.5% | 13.02 | 14.63 | 37.45 | 25 |
+| HEVC | NV12 亮条 | 1800 | 60.00 | 93.9% | 16.82 | 22.62 | 30.84 | 981 |
+| H.264 | BGRA 滚动图案 | 1800 | 60.00 | 118.6% | 13.40 | 15.18 | 62.69 | 44 |
+| HEVC | BGRA 滚动图案 | 1800 | 59.99 | 127.1% | 16.51 | 26.13 | 38.78 | 766 |
+| H.264 | NV12 滚动图案 | 3600 | 60.00 | 66.0% | 10.60 | 14.44 | 16.25 | 31 |
+
+全部收到编码回调。设置目标 40 Mbps，简单图案的实际码率可能更低。不限速亮条测试每次 300 帧，第三个参数设为 0。NV12 下 H.264 和 HEVC 分别为 99.53 和 127.56 帧/秒，BGRA 为 81.07 和 90.58 帧/秒。不可据此推算捕获、网络或最终显示帧率。
+
+## Sunshine 兼容性实验
+
+[官方 Intel 版](https://github.com/LizardByte/Sunshine/releases/tag/v2026.914.233613) 的进程已加载 GA10x 编码库，但报告没有屏幕录制授权，且创建 H.264 会话出现 -12902。以下对照不依赖录屏。
+
+```sh
+AUTO_VT=1 ./a16-vt h264 120 60
+AUTO_VT=1 A16_LLRC=1 ./a16-vt h264 120 60
+AUTO_VT=1 A16_LLRC=1 NVMTL_ENCODER_LLRC=1 ./a16-vt h264 120 60
+```
+
+后两种请求 EnableLowLatencyRateControl 的方式均返回 -12902。NO_METAL=1 AUTO_VT=1 的单独进程不主动初始化 Metal，返回 -12908。Sunshine-A16-llrc.patch 针对 [Sunshine 63d35f7](https://github.com/LizardByte/Sunshine/blob/63d35f702ee9e362e43263742981836ec0710384/src/video.cpp#L2078)，仅在 macOS 的 videotoolbox 编码器和环境变量 SUNSHINE_VT_SKIP_LLRC=1 同时满足时，移除 FFmpeg 的 LOW_DELAY 标志。保留闭合 GOP 和 realtime 设置。可能影响延迟，仍需实际串流测试。官方二进制没有这个选项。
