@@ -78,7 +78,7 @@ int main() {
     assert(output.start(&owner,&pci,w,h));
     output.tick(); assert(flushes==1 && !guards);
     assert(output.present(f)); src[(h-1)*p+w-1]=42; assert(output.present(f));
-    src[(h-1)*p+w-1]=43; output.tick(); output.tick();
+    src[(h-1)*p+w-1]=43; static_cast<unsigned *>(output.pixels())[w*h-1]=44; output.tick(); output.tick();
     assert(last==42 && guards==1 && flushes==2);
     f.format=NV_IOP_FMT_L10R; src[(h-1)*p+w-1]=1023u<<20;
     assert(output.present(f)); output.tick(); assert(last==0xffff0000);

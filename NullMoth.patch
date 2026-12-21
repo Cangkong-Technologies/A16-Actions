@@ -379,11 +379,31 @@ index 0000000..2d4b7f7
 +{
 +    return copy && index == 4 && gop && marked;
 +}
+diff --git a/kexts/NVRM/accel/nvaccel_stubs.h b/kexts/NVRM/accel/nvaccel_stubs.h
+index f1cb1d8..98a2858 100644
+--- a/kexts/NVRM/accel/nvaccel_stubs.h
++++ b/kexts/NVRM/accel/nvaccel_stubs.h
+@@ -134,6 +134,7 @@ public:
+     bool copyToBuffer(int a0, int a1, int a2, int a3, unsigned int a4, unsigned int a5, IOAccelEvent* a6, IOAccelResource2* a7, IOAccelSysMemory* a8, unsigned int a9, unsigned long long a10, unsigned int a11) APPLE_KEXT_OVERRIDE { ALOG("NVSurface::copyToBuffer"); return false; }
+     void submitSwapCopy(IOAccelEvent* a0, IOAccelResource2* a1, IOAccelResource2* a2) APPLE_KEXT_OVERRIDE {
+         (void)a0;
++        if (nvPanelSwap(a1,a2)) return;
+         nvAccelSwapProbe(a1, a2);
+         IOAccelResource2 *src = nvAccelResHasContent(a2) ? a2
+                               : nvAccelResHasContent(a1) ? a1 : nullptr;
 diff --git a/kexts/NVRM/accel/nvrm-accel.cpp b/kexts/NVRM/accel/nvrm-accel.cpp
-index 7e3ddbc..fa4ace5 100644
+index 7e3ddbc..9928cca 100644
 --- a/kexts/NVRM/accel/nvrm-accel.cpp
 +++ b/kexts/NVRM/accel/nvrm-accel.cpp
-@@ -90,6 +90,7 @@ static bool nvaccel_verbose() { static int v = -1; if (v < 0) { int x = 0; v = P
+@@ -51,6 +51,7 @@ class NVAccel;
+ static unsigned long long nvAccelGpuVaAlloc(IOAccelMemoryMap *map,
+                                            unsigned long long len, unsigned long long align);
+ static void               nvAccelGpuVaFree(IOAccelMemoryMap *map);
++static bool nvPanelSwap(IOAccelResource2 *, IOAccelResource2 *);
+ static bool               nvAccelFlipTo(IOAccelResource2 *res);
+ static bool               nvAccelCopyToScanout(IOAccelResource2 *res);
+ void                      nvAccelSwapProbe(IOAccelResource2 *a1, IOAccelResource2 *a2);
+@@ -90,6 +91,7 @@ static bool nvaccel_verbose() { static int v = -1; if (v < 0) { int x = 0; v = P
  #include "nv_iop_pixel.h"
  #include "nm_hybrid.h"
  #include "nm_hybrid_abi.h"
@@ -391,7 +411,7 @@ index 7e3ddbc..fa4ace5 100644
  #include "nm_hybrid_p2p.h"
  
  // ---- GPU core temperature, published into PerformanceStatistics -------------
-@@ -397,6 +398,46 @@ public:
+@@ -397,6 +399,46 @@ public:
      // this accelerator's NVRM service: with nvmultigpu=1 the NVRM that is a client of the same PCI device, else the first NVRM
      IOService *locateNVRM();
      IOService *fFB = nullptr;
@@ -438,7 +458,7 @@ index 7e3ddbc..fa4ace5 100644
      IOService *volatile fFBs[kNvMaxFB] = {};
      unsigned fFBRegistered = 0;
      IOLock *fRegLock = nullptr;
-@@ -408,11 +449,16 @@ public:
+@@ -408,11 +450,16 @@ public:
          unsigned idx = 0;
          OSNumber *num = OSDynamicCast(OSNumber, newService->getProperty("IOFBDependentIndex"));
          if (num) idx = num->unsigned32BitValue();
@@ -456,7 +476,7 @@ index 7e3ddbc..fa4ace5 100644
              else { newService->release(); what = "DUPLICATE -- the first one keeps the slot"; }
          }
          newService->retain();
-@@ -561,6 +607,11 @@ public:
+@@ -561,6 +608,11 @@ public:
              char owner[64] = "none found";
              bool other = false;
              headlessDisplayOwner(owner, sizeof owner, &other);
@@ -468,7 +488,7 @@ index 7e3ddbc..fa4ace5 100644
              const bool early = other && headlessNoDisplayHere();
              if (!early && me->fHeadlessWaited < me->fHeadlessDeadlineSec) {
                  uint64_t when = 0;
-@@ -633,7 +684,14 @@ public:
+@@ -633,7 +685,14 @@ public:
                   when, i, *(const volatile uint8_t *)(p + 0x298), *(const volatile uint8_t *)(p + 0x282));
          }
      }
@@ -483,7 +503,7 @@ index 7e3ddbc..fa4ace5 100644
          unsigned added = 0;
          for (unsigned i = 0; i < kNvMaxFB; i++) {
              IOService *fb = fFBs[i];
-@@ -641,14 +699,14 @@ public:
+@@ -641,14 +700,14 @@ public:
                  // The Intel panel (index 4, NMIntelFB) does not wait for NVIDIA heads that never publish: a machine with one
                  // monitor publishes only head 0, and the walk stopped there, so the Intel head got no pipe (measured,
                  // published 0x11 registered 0x1). Pipes are found by their framebuffer pointer, not their number.
@@ -500,7 +520,7 @@ index 7e3ddbc..fa4ace5 100644
              unsigned b = fDM->getFramebufferCount();
              ALOG("  %s: calling found_framebuffer(%s index %u) -- count before %u", why, fb->getName(), i, b);
              fDM->found_framebuffer((IOFramebuffer *)fb);
-@@ -704,8 +762,9 @@ public:
+@@ -704,8 +763,9 @@ public:
      }
      bool registerFramebufferLocked(int how) {
          if (!fDM) { ALOG("registerFramebuffer(%d): no display machine", how); return false; }
@@ -511,7 +531,7 @@ index 7e3ddbc..fa4ace5 100644
          ALOG("registerFramebuffer(%d): framebuffer count before = %u", how, before);
          if (how == 2) {
              if (before != 0) ALOG("  already %u -- refusing to re-run the family's sweep", before);
-@@ -720,12 +779,13 @@ public:
+@@ -720,12 +780,13 @@ public:
      }
      const OSSymbol *fSymAlloc = nullptr, *fSymFree = nullptr;
      IOReturn askFramebufferForVram(struct NVRMVramRequest *r, bool alloc) {
@@ -527,7 +547,7 @@ index 7e3ddbc..fa4ace5 100644
      }
      IOReturn askFramebufferForScanout(struct NVRMVramRequest *r, IOService *fb = nullptr) {
          if (!fb) fb = fFB;
-@@ -936,12 +996,17 @@ public:
+@@ -936,12 +997,17 @@ public:
                      im->release();
                      ALOG("watching for an Intel built-in panel (NMIntelFB) -> notifier %p", fIntelNote);
                  }
@@ -546,7 +566,7 @@ index 7e3ddbc..fa4ace5 100644
                  if (getProperty("MetalPluginName")) {
                      OSObject *mp = getProperty("MetalPluginName"); if (mp) mp->retain();
                      fMetalPlugin = mp;
-@@ -1153,6 +1218,10 @@ public:
+@@ -1153,6 +1219,10 @@ public:
          gAccel = gAccelTab.primary();
          publishPrimary();
          IOGraphicsAccelerator2::stop(provider);
@@ -557,7 +577,7 @@ index 7e3ddbc..fa4ace5 100644
      }
      virtual IOReturn callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) APPLE_KEXT_OVERRIDE;
  };
-@@ -1185,6 +1254,13 @@ IOAccelMemory *NVDisplayPipe::initFramebufferResource(unsigned int index, IOAcce
+@@ -1185,6 +1255,13 @@ IOAccelMemory *NVDisplayPipe::initFramebufferResource(unsigned int index, IOAcce
      for (unsigned i = 0; i < sizeof r; i++) ((volatile unsigned char *)&r)[i] = 0;
      r.version = NVRM_VRAM_ABI_VERSION;
      IOReturn ret = a->askFramebufferForScanout(&r, fb);
@@ -571,7 +591,7 @@ index 7e3ddbc..fa4ace5 100644
      if (ret == kIOReturnSuccess && r.kva && !r.phys) {
          // Another GPU's panel (NMIntelFB on a laptop without a MUX): its scanout is Intel memory with a CPU mapping and
          // no NVIDIA VRAM address. No vidmem may stand for it (addToAperture/getApertureMemoryDescriptor would hand
-@@ -1529,7 +1605,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
+@@ -1529,7 +1606,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
          // a frame of one flat colour, held back: the previous picture stays (nmflatskip)
          OSAddAtomic64(1, &gCntFlatHeld);
          return kIOReturnSuccess;
@@ -580,7 +600,7 @@ index 7e3ddbc..fa4ace5 100644
          OSAddAtomic64(1, &gCntIopSrcSurf); OSAddAtomic64(1, &gCntIopOk); OSAddAtomic64(1, &gCntIopOkHead[head]);
          return kIOReturnSuccess;
      } else if (s && gNmHybrid >= NMH_DMA && nvAccelHybridDma(this, fb, head, s)) {
-@@ -1584,7 +1660,16 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
+@@ -1584,7 +1661,16 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
      if (gNmHybrid >= NMH_OWNED && !q.phys && !fb->metaCast("NVRMNVDAFramebuffer") && !dst30
          && (srcFmt == NV_IOP_FMT_BGRA || srcFmt == NV_IOP_FMT_L10R))
          ownedDone = nvAccelHybridOwned(fb, head, src, w, h, pitch, from10, q.pitch);
@@ -598,7 +618,42 @@ index 7e3ddbc..fa4ace5 100644
          OSAddAtomic64(1, &gCntHyOwned);
      } else if (gNmHybrid >= NMH_COPY && !q.phys && !fb->metaCast("NVRMNVDAFramebuffer") && !dst30
          && (srcFmt == NV_IOP_FMT_BGRA || srcFmt == NV_IOP_FMT_L10R)) {
-@@ -1935,7 +2020,8 @@ static bool nvAccelRmHandles(NVAccel *owner, struct NVRMRmHandles *out)
+@@ -1666,6 +1752,9 @@ static int nvaccelfb_sysctl SYSCTL_HANDLER_ARGS
+ SYSCTL_PROC(_debug, OID_AUTO, nvaccelfb, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+             NULL, 0, nvaccelfb_sysctl, "I",
+             "register the NVIDIA framebuffer with the accelerator display machine (1 = found_framebuffer, 2 = family sweep)");
++static SInt64 gVio_swap, gVio_ce, gVio_present, gVio_wait, gVio_drop;
++static int gVioSource = 2;
++SYSCTL_INT(_debug, OID_AUTO, nmvio_source, CTLFLAG_RW | CTLFLAG_LOCKED, &gVioSource, 0, "VirtIO swap source: 0 probe, 1 first, 2 second");
+ #define NVACCEL_CNT(nm, var, desc) SYSCTL_QUAD(_debug, OID_AUTO, nm, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&var, desc)
+ NVACCEL_CNT(nvaccel_vm_alloc,         gCntVmAlloc,        "NVVidMemory::allocPhysical successes");
+ NVACCEL_CNT(nvaccel_vm_alloc_bytes,   gCntVmAllocBytes,   "bytes of VRAM granted to NVVidMemory");
+@@ -1721,6 +1810,11 @@ NVACCEL_CNT(nmhybrid_owned,        gCntHyOwned,        "hybrid: frames written i
+ NVACCEL_CNT(nmhybrid_dma,          gCntHyDma,          "hybrid: frames the copy engine wrote straight into the panel driver's buffers");
+ NVACCEL_CNT(nmhybrid_dma_timeouts, gCntHyDmaTimeout,   "hybrid: copy-engine frames that timed out (buffer quarantined)");
+ NVACCEL_CNT(nmflat_held,            gCntFlatHeld,       "frames of one flat colour held back from the flip (nmflatskip)");
++NVACCEL_CNT(nmvio_swap, gVio_swap, "VirtIO swap cumulative us");
++NVACCEL_CNT(nmvio_ce, gVio_ce, "VirtIO ce cumulative us");
++NVACCEL_CNT(nmvio_present, gVio_present, "VirtIO present cumulative us");
++NVACCEL_CNT(nmvio_wait, gVio_wait, "VirtIO wait cumulative us");
++NVACCEL_CNT(nmvio_drop, gVio_drop, "VirtIO drop count");
+ NVACCEL_CNT(nmhybrid_frames,        gCntHyFrames,       "hybrid: frames presented by copy to another GPU's panel");
+ NVACCEL_CNT(nmhybrid_words,         gCntHyWords,        "hybrid: pixels stored to the other GPU's scan-out");
+ NVACCEL_CNT(nmhybrid_words_skipped, gCntHyWordsSkipped, "hybrid: pixels not stored because they had not changed");
+@@ -1910,6 +2004,12 @@ static void nvaccelInstallSysctl(void)
+     sysctl_register_oid(&sysctl__debug_nmflat_held);
+     sysctl_register_oid(&sysctl__debug_nmhybrid_p2p); sysctl_register_oid(&sysctl__debug_nmhybrid_owned); sysctl_register_oid(&sysctl__debug_nmhybrid_dma); sysctl_register_oid(&sysctl__debug_nmhybrid_dma_timeouts);
+     sysctl_register_oid(&sysctl__debug_nmhybrid);
++    sysctl_register_oid(&sysctl__debug_nmvio_swap);
++    sysctl_register_oid(&sysctl__debug_nmvio_ce);
++    sysctl_register_oid(&sysctl__debug_nmvio_present);
++    sysctl_register_oid(&sysctl__debug_nmvio_wait);
++    sysctl_register_oid(&sysctl__debug_nmvio_drop);
++    sysctl_register_oid(&sysctl__debug_nmvio_source);
+     sysctl_register_oid(&sysctl__debug_nmhybrid_frames);        sysctl_register_oid(&sysctl__debug_nmhybrid_words);
+     sysctl_register_oid(&sysctl__debug_nmhybrid_words_skipped); sysctl_register_oid(&sysctl__debug_nmhybrid_flips);
+     sysctl_register_oid(&sysctl__debug_nmhybrid_import_fail);
+@@ -1935,7 +2035,8 @@ static bool nvAccelRmHandles(NVAccel *owner, struct NVRMRmHandles *out)
              ALOG("nvAccelRmHandles: no NVAccel instance yet -- too early"); }
          return false;
      }
@@ -608,7 +663,7 @@ index 7e3ddbc..fa4ace5 100644
          if (nvRmHandlesLogged < 8) { nvRmHandlesLogged++;
              ALOG("nvAccelRmHandles: no framebuffer has published yet -- will retry"); }
          return false;
-@@ -1949,7 +2035,7 @@ static bool nvAccelRmHandles(NVAccel *owner, struct NVRMRmHandles *out)
+@@ -1949,7 +2050,7 @@ static bool nvAccelRmHandles(NVAccel *owner, struct NVRMRmHandles *out)
      struct NVRMRmHandles h;
      nvAccelZero(&h, sizeof h);
      h.version = NVRM_GPUVA_ABI_VERSION;
@@ -617,7 +672,7 @@ index 7e3ddbc..fa4ace5 100644
      sym->release();
      if (r != kIOReturnSuccess || !h.kapiDevice) {
          if (nvRmHandlesLogged < 8) { nvRmHandlesLogged++;
-@@ -3185,7 +3271,7 @@ bool nvAccelResHasContent(IOAccelResource2 *res)
+@@ -3185,7 +3286,7 @@ bool nvAccelResHasContent(IOAccelResource2 *res)
      const unsigned w     = *(const volatile unsigned short *)(r + kNvResWidth);
      const unsigned h     = *(const volatile unsigned short *)(r + kNvResHeight);
      const unsigned pitch = *(const volatile unsigned int   *)(r + 0xb8);
@@ -626,7 +681,7 @@ index 7e3ddbc..fa4ace5 100644
      const volatile unsigned int *px = (const volatile unsigned int *)vm->fKva;
      const unsigned ppr = pitch / 4;
      for (unsigned iy = 1; iy <= 4; iy++)
-@@ -3208,13 +3294,69 @@ void nvAccelSwapProbe(IOAccelResource2 *a1, IOAccelResource2 *a2)
+@@ -3208,13 +3309,100 @@ void nvAccelSwapProbe(IOAccelResource2 *a1, IOAccelResource2 *a2)
  static unsigned nvFlipWhy = 0;
  #define NVFLIPWHY(...) do { if (nvFlipWhy < 20) { nvFlipWhy++; ALOG(__VA_ARGS__); } } while (0)
  
@@ -634,7 +689,13 @@ index 7e3ddbc..fa4ace5 100644
 +// The source is only valid during this call. Stage the completed frame using
 +// the same serialized copy engine path as NVResource::pageoff.
 +static SInt64 gVirtioSwapOK = 0, gVirtioSwapFailed = 0;
++static void vioTime(SInt64 *v, uint64_t start) {
++    uint64_t ns=0;
++    absolutetime_to_nanoseconds(mach_absolute_time()-start,&ns);
++    OSAddAtomic64(ns/1000,v);
++}
 +static bool nvVirtualSwap(NVAccel *a, IOAccelResource2 *res) {
++    if (!res) return false;
 +    auto *vm = nvres_vidmem(res);
 +    if (!vm || !vm->fRmHandle || vm->fScanout) return false;
 +    const unsigned char *r = (const unsigned char *)res;
@@ -643,6 +704,16 @@ index 7e3ddbc..fa4ace5 100644
 +    const unsigned pitch = *(const volatile unsigned *)(r+0xb8);
 +    const unsigned long long len = (unsigned long long)h*pitch;
 +    if (!nmvMode(w,h) || pitch != w*4 || len > vm->fBytes) return false;
++    if (r[kNvResType] == 0xc0) {
++        void *cache = *(void *volatile *)(r+kNvResCache);
++        void *surf = cache ? *(void *volatile *)((unsigned char*)cache+0x10) : nullptr;
++        if (surf) {
++            uint64_t t = mach_absolute_time();
++            bool ready = nvSurfWaitReady(_ZNK9IOSurface12getSurfaceIDEv(surf));
++            vioTime(&gVio_wait,t);
++            if (!ready) return false;
++        }
++    }
 +    NVRMRmHandles handles = {};
 +    if (!nvAccelRmHandles(a,&handles)) return false;
 +    IOLock *lk = nvSVStageLock();
@@ -661,18 +732,22 @@ index 7e3ddbc..fa4ace5 100644
 +        q.version=NVRM_SS_RM_VERSION; q.status=NVRM_SS_OFF;
 +        q.kapiDevice=handles.kapiDevice; q.kapiMemory=vm->fRmHandle;
 +        q.pages=pa; q.pageCount=pages; q.length=len;
++        uint64_t ct=mach_absolute_time();
 +        IOService *nvrm = nvAccelNVRM(a);
 +        const OSSymbol *sym = OSSymbol::withCStringNoCopy(NVRM_SS_FN_PAGEOFF);
 +        if (nvrm && sym) nvrm->callPlatformFunction(sym,false,&q,nullptr,nullptr,nullptr);
 +        if (sym) sym->release();
 +        st = q.status;
++        vioTime(&gVio_ce,ct);
 +        if (st == 0) {
++            ct=mach_absolute_time();
 +            NMVFrame f = {(const volatile unsigned *)sb->getBytesNoCopy(),w,h,pitch,NV_IOP_FMT_BGRA};
 +            const OSSymbol *fn = OSSymbol::withCStringNoCopy(NMV_PRESENT);
 +            if (fn) {
 +                ok = a->fFBs[4]->callPlatformFunction(fn,false,&f,nullptr,nullptr,nullptr) == kIOReturnSuccess;
 +                fn->release();
 +            }
++            vioTime(&gVio_present,ct);
 +        } else if (st == 0x65u) gNVSVStageBuf = nullptr;
 +        IOFree(pa,pages*sizeof(unsigned long long));
 +    }
@@ -685,6 +760,17 @@ index 7e3ddbc..fa4ace5 100644
 +    return ok;
 +}
 +
++static bool nvPanelSwap(IOAccelResource2 *first, IOAccelResource2 *second) {
++    NVAccel *a = NVAccel::forDisplay();
++    if (!a || !a->hasVirtioPanel() || gNvHeadsPiped != 0x10) return false;
++    uint64_t t = mach_absolute_time();
++    int sel = gVioSource;
++    auto *src = sel==2 ? second : sel==1 ? first :
++        nvAccelResHasContent(second) ? second : nvAccelResHasContent(first) ? first : nullptr;
++    if (!nvVirtualSwap(a,src)) OSAddAtomic64(1,&gVio_drop);
++    vioTime(&gVio_swap,t);
++    return true;
++}
  #define NVSCANOUT_COPY_MAX 120
  static unsigned nvScanoutCopies = 0;
  static bool nvAccelCopyToScanout(IOAccelResource2 *res)

@@ -1,9 +1,9 @@
 diff --git a/src/NMScanout.hpp b/src/NMScanout.hpp
 new file mode 100644
-index 0000000..10dc944
+index 0000000..dc6f0e1
 --- /dev/null
 +++ b/src/NMScanout.hpp
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,150 @@
 +// Single worker owns the virtqueue. Producer writes only the CPU aperture.
 +#pragma once
 +#ifndef NMV_HOST_TEST
@@ -21,6 +21,17 @@ index 0000000..10dc944
 +    unsigned long long produced = 0, shown = 0, transfers = 0;
 +    unsigned long long gpuFlushes = 0;
 +    bool failed = false;
++    unsigned *pending = nullptr;
++    uint64_t snapshotUs = 0, transferUs = 0, flushUs = 0;
++    static uint64_t us() {
++#ifdef NMV_HOST_TEST
++        return 0;
++#else
++        uint64_t ns=0;
++        absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++        return ns/1000;
++#endif
++    }
 +    IOService *owner = nullptr;
 +
 +    static IOBufferMemoryDescriptor *alloc(unsigned size) {
@@ -46,16 +57,24 @@ index 0000000..10dc944
 +        // Mirror software drawing before the first GPU frame. Once the pipe runs,
 +        // only transfer new frames. If QEMU falls behind, snapshot the latest one.
 +        if (seq && seq == s->shown) { IOLockUnlock(s->lock); return; }
-+        memcpy(s->backing->getBytesNoCopy(), s->screen->getBytesNoCopy(), s->bytes);
++        uint64_t t=us();
++        memcpy(s->backing->getBytesNoCopy(), seq ? s->pending : s->screen->getBytesNoCopy(), s->bytes);
++        const uint64_t copied=us();
 +        IOLockUnlock(s->lock);
-+        if (!s->device.transferToHost(1, s->width, s->height) ||
-+            !s->device.flushResource(1, s->width, s->height)) {
++        bool sent=s->device.transferToHost(1, s->width, s->height);
++        const uint64_t sentAt=us();
++        if (!sent || !s->device.flushResource(1, s->width, s->height)) {
 +            IOLockLock(s->lock);
 +            s->failed = true;
 +            IOLockUnlock(s->lock);
 +            s->owner->setProperty("NMVirtioFailed", kOSBooleanTrue);
 +            IOLog("NMGopFB: virtio transfer/flush failed, submissions stopped\n");
 +            return;
++        }
++        if (seq) {
++            s->snapshotUs += copied-t;
++            s->transferUs += sentAt-copied;
++            s->flushUs += us()-sentAt;
 +        }
 +        const bool firstFrame = seq && !s->shown;
 +        if (firstFrame) {
@@ -66,6 +85,9 @@ index 0000000..10dc944
 +        ++s->transfers;
 +        if (seq) ++s->gpuFlushes;
 +        if (s->transfers == 1 || firstFrame || (seq ? !(s->gpuFlushes % 60) : !(s->transfers % 60))) {
++            s->owner->setProperty("NMVirtioSnapshotUs",s->snapshotUs,64);
++            s->owner->setProperty("NMVirtioTransferUs",s->transferUs,64);
++            s->owner->setProperty("NMVirtioFlushUs",s->flushUs,64);
 +            s->owner->setProperty("NMVirtioFrameFlushes", s->gpuFlushes, 64);
 +            s->owner->setProperty("NMVirtioTransfers", s->transfers, 64);
 +            s->owner->setProperty("NMVirtioSequence", seq, 64);
@@ -99,6 +121,13 @@ index 0000000..10dc944
 +    }
 +    ~NMScanout() {
 +        stop();
++        if (pending) {
++#ifdef NMV_HOST_TEST
++            delete[] pending;
++#else
++            IOFree(pending,bytes);
++#endif
++        }
 +        if (screen) { screen->complete(); screen->release(); screen = nullptr; }
 +        if (lock) { IOLockFree(lock); lock = nullptr; }
 +    }
@@ -107,7 +136,19 @@ index 0000000..10dc944
 +    bool present(const NMVFrame &frame) {
 +        if (!lock) return false;
 +        IOLockLock(lock);
-+        const bool ok = !failed && backing && nmvCopy(static_cast<unsigned *>(pixels()), width, height, frame);
++        // The console aperture is writable by software, even after a GPU submit.
++        if (!pending && backing && !failed) {
++#ifdef NMV_HOST_TEST
++            pending = new unsigned[bytes/4];
++#else
++            pending = static_cast<unsigned *>(IOMalloc(bytes));
++#endif
++        }
++        bool ok = !failed && backing && pending;
++        if (ok && frame.pixels && frame.width==width && frame.height==height &&
++            frame.pitch==width*4 && frame.format==NV_IOP_FMT_BGRA)
++            memcpy(pending,const_cast<const unsigned *>(frame.pixels),bytes);
++        else if (ok) ok=nmvCopy(pending,width,height,frame);
 +        if (ok) ++produced;
 +        IOLockUnlock(lock);
 +        return ok;
