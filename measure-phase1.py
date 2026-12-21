@@ -31,7 +31,8 @@ def read_frame_counts():
                                 capture_output=True, text=True)
         if result.returncode == 0:
             stats[name] = int(result.stdout)
-    for stage in ("SampleUs", "SnapshotUs", "TransferUs", "FlushUs"):
+    for stage in ("SampleUs", "SnapshotUs", "TransferUs", "FlushUs", "QueueUs",
+                  "DmaUs", "DmaFrames", "DmaLate", "ReadyLate", "DoneLate", "WorkerLate"):
         if "NMVirtio" + stage in panel:
             stats[stage] = int(panel["NMVirtio" + stage])
     return time.monotonic(), ok, flushed, panel["NMVirtioSequence"], iop, stats
@@ -63,6 +64,14 @@ if __name__ == "__main__":
             print(f"{key} delta: {after[key]-value}")
             continue
         if key in ("SampleUs", "drop"):
+            continue
+        if key == "DmaUs":
+            frames = after["DmaFrames"] - before["DmaFrames"]
+            if frames:
+                print(f"DMA buffer held: {(after[key]-value)/frames/1000:.3f} ms per direct frame")
+            continue
+        if key.endswith("Late") or key == "DmaFrames":
+            print(f"{key} delta: {after[key]-value}")
             continue
         count = sent2 - sent if key.endswith("Us") else copied2 - copied
         if key == "swap":
