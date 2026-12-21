@@ -1,6 +1,6 @@
 # A16 与 VirtIO 显示实验
 
-PVE 上的 macOS Sequoia 15.8.4 已识别单颗 NVIDIA A16 并通过 Metal 应用测试。A16 复制引擎读回帧，VirtIO 2D 输出 2560×1440。移动窗口时采到软件合成路径，尚未证实持续 GPU 桌面合成。仍在排查残影和帧率，未达到 2K60。详见[测试记录](PHASE1.md)。
+PVE 上的 macOS Sequoia 15.8.4 已用单颗 NVIDIA A16 完成 WindowServer Metal 桌面合成，通过 VirtIO 2D 输出 2560×1440。窗口退出后未检测到残影，尚未稳定达到每秒 60 次刷新。直接 DMA 为实验选项，默认关闭。详见[测试记录](PHASE1.md)。
 
 在 Actions → A16 Phase 1 → Run workflow 手动选择 all 或 panel。panel 构建 NMGopFB 和 NVRMAGDC。all 额外构建 NVRMFB 和两个版本的 NVAccel。工作流锁定上游提交和 Xcode 16.4，在 macos-15 上交叉编译 x86_64，若 runner 移除该版本需更新 DEVELOPER_DIR。
 

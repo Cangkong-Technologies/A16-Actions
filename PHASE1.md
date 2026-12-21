@@ -1,8 +1,46 @@
 # A16 渲染与 VirtIO 输出实验
 
-**状态**　Sequoia 15.8.4 已验证单独 VirtIO 2D 桌面。使用原版 PVE QEMU，修改了测试 VM 的显示设备、OpenCore 启动盘及内核扩展。目标是单颗 A16 PF、2560×1440、60 Hz。尚未验证 macOS 26。
+**状态**　Sequoia 15.8.4 已验证单独 VirtIO 2D 桌面，以及单颗 A16 上的 CompositorMetal 与 IOPresentment 桌面输出。使用原版 PVE QEMU。只测试了 2560×1440、60 Hz 的 Sequoia 虚拟机，macOS 26 未实测。显示模式和实际帧率分开记录。
 
-### 动态桌面复测和更正
+## 混合模式切入 Metal
+
+在 24H326 的 CoreDisplay 中观察到 IOObjectCopyClass 与 CFStringFind 调用，分类条件包括 Intel、AMD、AppleParavirt 和 NVDA。原本的 NMGopFB 类名没有命中。将 NVRMDisplay 上的虚拟屏改为 NMGopFB 的子类 NMNVDAFramebuffer，保留父类匹配、PCI ID、AGDC 和逻辑头 4。独立 VirtIO 模式仍用原类。没有修改系统框架或 CoreDisplay 偏好。
+
+[50847016738](https://github.com/Cangkong-Technologies/A16-Actions/actions/runs/50847016738) 仅换 NMGopFB，沿用 50834987375 的 NVAccel。BAR1 为 512 MiB。停用 a16-pulse 和 a16-load。移动 512×320 的带标题、阴影和帧号窗口，WindowServer 的 4 秒采样显示 CompositorMetal::CompositeLayersToDestination、NVMTLRenderCommandEncoder 绘制调用、NVMTLCommandBuffer 提交以及 IOAccelDisplayPipeTransactionEnd。该样本没出现 CompositorSW。单独进程中 IOPresentmentGetMap 仍返回空，不能据此判断 WindowServer 的实际路径。
+
+中间 60 秒内，nmhybrid_frames 和 nvaccel_iop_ok_h4 都从 443 增至 3836，平均 56.55 次/秒。nmvio_swap 保持零。NMVirtioFrameFlushes 从 420 增至 3600，约 53 次/秒。两次发布的序号 425 和 3789 之间合并了 184 帧。IOP 失败、表面等待超时及显存拒绝均为零。测试结束后对窗口轨迹区域做截图差分，超过 8 级的差异像素为零。冷启动后再次确认进入 IOP。
+
+### 及时提交完整帧
+
+[50848191299](https://github.com/Cangkong-Technologies/A16-Actions/actions/runs/50848191299) 在完整帧写入后立即唤醒唯一的 VirtIO 工作线程，软件 VBL 继续提供心跳。TRANSFER 确认前仍保护 backing，停止时先在锁内断开提交入口，再在锁外等待工作线程退出。NMVirtioSampleUs 记录批次完成时刻，用它计算两次公布计数之间的平均刷新率。
+
+两段约 60 秒的移动窗口测试中，工作线程分别确认 2940 和 2640 帧，批次平均 49.47 和 43.67 次/秒。两次序号增量均等于刷新增量。第一段结束时的 148 个差异像素来自鼠标指针，第二段为零。启动后存在后台任务，不能直接用跨启动的平均速度推断改动收益。
+
+### 直接传输对照
+
+[50850170711](https://github.com/Cangkong-Technologies/A16-Actions/actions/runs/50850170711) 更新 NVAccel 15 和 NMGopFB。保留 nmhybrid=1，使用运行时开关 `sudo sysctl debug.nmvio_dma=1` 开启，设为 0 关闭。该开关默认关闭，不持久化。IOP 使用 GPU 显存里的 BGRA 帧，尺寸、行跨度及缓冲区容量都匹配时，允许 NVIDIA 复制引擎写入 VirtIO 的连续 backing。只有复制完成才可提交，设备超时则隔离目标内存并停止使用。忙碌或不符合条件时保留原来的 IOSurface 路径。仍需在主机上执行 VirtIO 2D 传输和刷新。
+
+同一桌面会话连续移动窗口 135 秒，应用共请求 8100 次位置更新。先预热 7 秒，每段设置开关后等待 4 秒，采样约 26 秒。以下数据用各自的计数器时间窗计算。第一段开启 DMA 时另有一次控制台截图和一次计数查询。
+
+| DMA | IOP 事务/秒 | VirtIO 刷新/秒 | DMA 命中 | 跳过复制 | 合并帧 |
+|---|---:|---:|---:|---:|---:|
+| 关 | 52.74 | 52.95 | 0/1377 | 113 | 0 |
+| 开 | 48.52 | 48.43 | 1192/1267 | 12 | 0 |
+| 开 | 55.59 | 55.49 | 1379/1452 | 10 | 0 |
+| 关 | 46.81 | 46.90 | 0/1223 | 83 | 0 |
+
+所有采样窗口的 DMA 超时、IOP 失败、表面等待超时和显存拒绝增量均为零。窗口退出后轨迹区域差异为零。开启时跳过复制的次数较少，刷新速度仍有波动。这里没有验证浏览器可见帧率、所有帧的顺序或无撕裂。
+
+随后开启 DMA，分别运行 `a16-motion 68` 和 `a16-motion 68 plain`，取中间约 60 秒。两次均请求 4080 次位置更新，采样期间未抓图。IOP 按查询时间计算，VirtIO 按驱动每 60 帧公布的批次时间计算，两个时间窗边界不同。
+
+| 窗口 | IOP 事务/秒 | VirtIO 刷新/秒 | DMA 命中 | 跳过复制 | 平均传输耗时 | 平均刷新耗时 |
+|---|---:|---:|---:|---:|---:|---:|
+| 带动态标题和阴影 | 42.33 | 42.22 | 2425/2548 | 11 | 4.81 ms | 1.03 ms |
+| 无标题无阴影、不透明 | 46.24 | 45.77 | 2660/2784 | 17 | 4.64 ms | 0.90 ms |
+
+VirtIO 分别完成 2580 和 2760 次刷新，两轮序号增量均等于刷新增量。两轮均未记录 DMA 超时、IOP 失败、表面等待超时或显存拒绝，退出后轨迹区域超过 8 级的差异像素均为零。IOP 事务速率也低于 60 次/秒。工作线程与合成异步执行，平均传输和刷新耗时无法说明尾部延迟或锁等待。下一步需对齐每帧的提交、GPU 完成、获取 backing 和 TRANSFER 确认时间。
+
+## 软件合成与末帧滞留的历史对照
 
 在登录后移动窗口时，WindowServer 的主线程采样出现 CompositorSW::CompositeLayersToDestination 和 IOAccelWriteLockSurfaceWithOptions。CoreDisplay 反复记录 copy_forward_region 失败，错误码 0xe00002c7。启动时的 Metal compositor activated、A16 能做离屏绘制、复制引擎读回帧都不足以证明动态桌面持续硬件合成。下文首次测试的结果按此理解。
 
@@ -21,7 +59,7 @@
 
 在登录后的单屏 2560×1440、1× 缩放环境下，保持鼠标静止，保存一张原生尺寸的 QEMU 截图。运行 a16-motion，待窗口关闭约两秒再截图。运行 `python3 check-motion.py before.png after.png`，需安装 Pillow。脚本仅比较覆盖窗口轨迹的区域，忽略每个通道不超过 8 的差异。它不能判断运动时是否撕裂。
 
-诊断构建 50836731339 中，一次 12 秒的测试有 487 次交换，244 次仅第二个资源包含有效采样，另 243 次两个资源的采样都为零。未做回写时，退出后有 185076 个像素不同。把第二个资源复制到第一个的实验仍残留 185076 个像素，且速度下降，已撤回。最终的内核补丁对应构建 50834987375。
+诊断构建 50836731339 中，一次 12 秒的测试有 487 次交换，244 次仅第二个资源包含有效采样，另 243 次两个资源的采样都为零。未做回写时，退出后有 185076 个像素不同。把第二个资源复制到第一个的实验仍残留 185076 个像素，且速度下降，已撤回。这一阶段的内核补丁对应构建 50834987375。
 
 可用以下命令编译两个无外部依赖的测试程序。a16-pulse 在左下角放置 4×4 像素、不接收鼠标的窗口，监测合成提交计数。画面更新停止约 90 ms 后，它尝试触发四次小范围重绘，再暂时忽略自身触发的提交。仅用于验证末帧滞留，不保证刷新同步或消除所有残影。默认运行 90 秒，参数 0 表示持续到退出。
 
@@ -51,7 +89,7 @@ wait
 | Metal 每轮间隔 42 ms，带标题，另采样进程 | 32 秒 | 77/80 | 2.33 ms | 21.50 |
 | Metal 每轮间隔 12 ms，无标题和阴影 | 32 秒 | 78/80 | 2.33 ms | 30.31 |
 
-42 ms 组的 5 秒采样中，WindowServer 主线程 1458 个样本有 829 个位于 CompositorSW 的图层合成调用，193 个位于 IOAccelWriteLockSurfaceWithOptions。采样比例不能直接换算成每帧 GPU 耗时。后续应检查 CoreDisplay 的合成目标选择和 copy_forward_region 失败，验证能否进入 IOP 事务。单独加速传输不足以达到 60 fps。
+42 ms 组的 5 秒采样中，WindowServer 主线程 1458 个样本有 829 个位于 CompositorSW 的图层合成调用，193 个位于 IOAccelWriteLockSurfaceWithOptions。采样比例不能直接换算成每帧 GPU 耗时。新版对 CoreDisplay 的适配见本文开头。单独加速传输不足以达到 60 fps。
 
 复测时先编译 `clang -Os a16-load.c -o a16-load`。在另一个终端启动 `A16_DELAY_US=12000 ./a16-load --render`，持续约 44 秒，每 120 帧验证一次读回。同步启动 `./a16-motion 40`，简化窗口测试改用 `./a16-motion 40 plain`。在起动后约 4 秒和 36 秒取计数器差值。a16-load 报告的离屏速度不计入桌面成绩。
 
@@ -101,7 +139,7 @@ Sequoia 15.8.4 (24H326) 上，系统把在线的 2560×1440 主屏列在 NVIDIA 
 
 1. [NVRMFB](NullMoth.patch) 新增 NMVirtioRender，在 NVRMDisplay 的 0 号节点上取得 KAPI 设备，复用原分配器的 BAR1 信息、显存申请、释放和句柄查询。它不向 WindowServer 注册实体屏，不枚举连接器。依赖 NVRM 发布 display nub、KAPI 支持无显示分配，以及未启动为实体屏的分配器能独立工作。任何一项失败都可能需要继续拆分 RM 和 NVKMS。
 2. [NVAccel](NullMoth.patch) 先读 nmhybrid，再监听服务。等 NMVirtioRender 和带标记的 NMGopFB 都出现，才把 0x10 置入已发布掩码。只将 head 4 交给显示管线，显存请求单独路由。performTransaction 沿用 IOSurface 就绪检查，把可读合成帧同步交给 [像素转换](NullMoth.patch)，支持 BGRA、l10r 和 RGhA，输出 8 位 BGRX。
-3. [NMGopFB](NullMoth.patch) 的专用构建只接管 1af4:1050。复用 [VirtioGPU 的 2D 队列](VirtioGPU.patch)，[输出线程](VirtioGPU.patch) 每个软件 VBL 最多取一次最新快照，串行执行 TRANSFER_TO_HOST_2D、RESOURCE_FLUSH 到 scanout 0。在收到第一幅合成帧之前同步软件屏幕，之后无新帧则跳过。超时或设备错误会停止提交。没有改宿主端，不涉及视频编解码、VirGL、DMA 跨卡共享或零拷贝。
+3. [NMGopFB](NullMoth.patch) 的专用构建只接管 1af4:1050。复用 [VirtioGPU 的 2D 队列](VirtioGPU.patch)，[输出线程](VirtioGPU.patch) 收到完整帧就调度，忙时保留最新一帧，串行执行 TRANSFER_TO_HOST_2D、RESOURCE_FLUSH 到 scanout 0。在收到第一幅合成帧之前同步软件屏幕，之后无新帧则跳过。超时或设备错误会停止提交。没有改宿主端，不涉及视频编解码、VirGL、DMA 跨卡共享或零拷贝。
 
 4. NVRMAGDC 在混合模式下识别虚拟屏，供 AppleGPUWrangler 建立显示器与加速器的关联。
 
