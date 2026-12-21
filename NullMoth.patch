@@ -84,7 +84,7 @@ index 9ae507f..e172809 100755
  echo "kmod_info:    $(nm "$K/Contents/MacOS/$NAME" | grep -c "_kmod_info")"
  echo "metaclasses:  $(nm "$K/Contents/MacOS/$NAME" | grep -c "gMetaClass")"
 diff --git a/kexts/NMGopFB/gopfb.cpp b/kexts/NMGopFB/gopfb.cpp
-index c60ab9f..fcea607 100644
+index c60ab9f..b4d1b2f 100644
 --- a/kexts/NMGopFB/gopfb.cpp
 +++ b/kexts/NMGopFB/gopfb.cpp
 @@ -36,6 +36,12 @@
@@ -130,7 +130,7 @@ index c60ab9f..fcea607 100644
          if (fVblTimer) { uint64_t d; clock_interval_to_deadline((uint32_t)(kFrameNs / 1000), kMicrosecondScale, &d); fVblNext = d; thread_call_enter_delayed(fVblTimer, d); }
          GFBLOG("vbl timer %s", fVblTimer ? "armed (60 Hz)" : "ALLOCATE FAILED");
      }
-@@ -111,7 +124,25 @@ public:
+@@ -111,7 +124,24 @@ public:
      IOReturn getTimingInfoForDisplayMode(IODisplayModeID mode, IOTimingInformation *info) override {
          if (mode != 1 || !info) return kIOReturnUnsupportedMode;
          bzero(info, sizeof(*info));
@@ -151,13 +151,12 @@ index c60ab9f..fcea607 100644
 +        d.verticalSyncConfig = small ? 1 : 0;
 +        d.pixelClock = d.minPixelClock = d.maxPixelClock =
 +            (fWidth+d.horizontalBlanking)*(fHeight+d.verticalBlanking)*60ull;
-+        d.detailedTimingModeID = 1;
 +        info->flags = kIODetailedTimingValid;
 +#endif
          return kIOReturnSuccess;
      }
      IOReturn setDisplayMode(IODisplayModeID mode, IOIndex depth) override { return (mode == 1 && depth == 0) ? kIOReturnSuccess : kIOReturnUnsupported; }
-@@ -168,11 +199,61 @@ public:
+@@ -168,11 +198,61 @@ public:
  };
  
  OSDefineMetaClassAndStructors(NMGopFB, IOFramebuffer)
@@ -219,7 +218,7 @@ index c60ab9f..fcea607 100644
      if (!pci) return nullptr;
      if (PE_parse_boot_argn("-nmgopfboff", nullptr, 0)) { GFBLOG("off by boot-arg"); return nullptr; }
      // One switch, default off, the same one NMIntelFB and the accelerator read.
-@@ -180,6 +261,13 @@ IOService *NMGopFB::probe(IOService *provider, SInt32 *score)
+@@ -180,6 +260,13 @@ IOService *NMGopFB::probe(IOService *provider, SInt32 *score)
      fHyLevel = nmh_level_parse(present, lv);
      if (!fHyLevel) return nullptr;
      const uint16_t ven = pci->configRead16(kIOPCIConfigVendorID), dev = pci->configRead16(kIOPCIConfigDeviceID);
@@ -233,7 +232,7 @@ index c60ab9f..fcea607 100644
      // the AMD / Intel test driver (NMXGPU) drives the whole GPU, display included, when it is installed
      int nmx = 0;
      if (OSDictionary *m = IOService::serviceMatching("NMXGPU")) {
-@@ -196,6 +284,7 @@ IOService *NMGopFB::probe(IOService *provider, SInt32 *score)
+@@ -196,6 +283,7 @@ IOService *NMGopFB::probe(IOService *provider, SInt32 *score)
      }
      GFBLOG("%04x:%04x selected (hybrid level %d)", ven, dev, fHyLevel);
      return IOFramebuffer::probe(provider, score);
@@ -241,7 +240,7 @@ index c60ab9f..fcea607 100644
  }
  
  // Finds the firmware framebuffer, checks it against this GPU's BARs and maps it write-combined.
-@@ -231,15 +320,55 @@ bool NMGopFB::adoptFirmwareFramebuffer(IOPCIDevice *pci)
+@@ -231,15 +319,55 @@ bool NMGopFB::adoptFirmwareFramebuffer(IOPCIDevice *pci)
  bool NMGopFB::start(IOService *provider)
  {
      IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
@@ -298,7 +297,7 @@ index c60ab9f..fcea607 100644
      GFBLOG("hybrid: provider NMGopFB %ux%u pitch %u level %d (CPU-mapped scanout, no VRAM)", fWidth, fHeight, fRowBytes, fHyLevel);
      setProperty("NMGopFBHybridLevel", (unsigned long long)fHyLevel, 32);
      setProperty("built-in", kOSBooleanTrue);
-@@ -253,6 +382,10 @@ void NMGopFB::stop(IOService *provider)
+@@ -253,6 +381,10 @@ void NMGopFB::stop(IOService *provider)
  {
      fStopping = true;
      if (fVblTimer) { thread_call_cancel(fVblTimer); while (!thread_call_free(fVblTimer)) { thread_call_cancel(fVblTimer); IOSleep(5); } fVblTimer = nullptr; }
@@ -309,7 +308,7 @@ index c60ab9f..fcea607 100644
      OSSafeReleaseNULL(fSurfMap);
      IOFramebuffer::stop(provider);
  }
-@@ -289,6 +422,18 @@ IOReturn NMGopFB::getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPix
+@@ -289,6 +421,18 @@ IOReturn NMGopFB::getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPix
  // refused with a reason, so the accelerator copies.
  IOReturn NMGopFB::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4)
  {
@@ -328,7 +327,7 @@ index c60ab9f..fcea607 100644
      if (fn && fn->isEqualTo(NMH_FN_IMPORT)) {
          NMHybridReq *q = (NMHybridReq *)p1;
          if (!q || q->version != NMH_ABI_VERSION) return kIOReturnBadArgument;
-@@ -299,8 +444,13 @@ IOReturn NMGopFB::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1,
+@@ -299,8 +443,13 @@ IOReturn NMGopFB::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1,
      if (fn && fn->isEqualTo(NVRM_VRAM_FN_SCANOUT)) {
          NVRMVramRequest *r = (NVRMVramRequest *)p1;
          if (!r || r->version != NVRM_VRAM_ABI_VERSION) return kIOReturnBadArgument;
