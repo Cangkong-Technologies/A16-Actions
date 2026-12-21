@@ -380,7 +380,7 @@ index 0000000..2d4b7f7
 +    return copy && index == 4 && gop && marked;
 +}
 diff --git a/kexts/NVRM/accel/nvrm-accel.cpp b/kexts/NVRM/accel/nvrm-accel.cpp
-index 7e3ddbc..683f17d 100644
+index 7e3ddbc..e783995 100644
 --- a/kexts/NVRM/accel/nvrm-accel.cpp
 +++ b/kexts/NVRM/accel/nvrm-accel.cpp
 @@ -90,6 +90,7 @@ static bool nvaccel_verbose() { static int v = -1; if (v < 0) { int x = 0; v = P
@@ -391,11 +391,35 @@ index 7e3ddbc..683f17d 100644
  #include "nm_hybrid_p2p.h"
  
  // ---- GPU core temperature, published into PerformanceStatistics -------------
-@@ -397,6 +398,22 @@ public:
+@@ -397,6 +398,46 @@ public:
      // this accelerator's NVRM service: with nvmultigpu=1 the NVRM that is a client of the same PCI device, else the first NVRM
      IOService *locateNVRM();
      IOService *fFB = nullptr;
 +    IOService *volatile fRender = nullptr;
++    // One fixed allocation for the lifetime of the virtual pipe. Never pass a
++    // guest RAM address as GPU memory or allocate from the mode-change callback.
++    NVRMVramRequest fVirtualScanout = {};
++    void prepareVirtualScanout() {
++        int enabled = 0;
++        if (fVirtualScanout.handle || !hasVirtioPanel() || !fRender || fFB ||
++            !PE_parse_boot_argn("nmpipe", &enabled, sizeof enabled) || enabled != 1) return;
++        NVRMVramRequest info = {};
++        info.version = NVRM_VRAM_ABI_VERSION;
++        if (askFramebufferForScanout(&info, fFBs[4]) != kIOReturnSuccess ||
++            !nmvMode(info.width,info.height) || info.pitch != 4u*info.width) return;
++        NVRMVramRequest mem = {};
++        mem.version = NVRM_VRAM_ABI_VERSION;
++        mem.size = (unsigned long long)info.pitch * info.height;
++        if (askFramebufferForVram(&mem,true) != kIOReturnSuccess || !mem.handle) {
++            ALOG("VirtIO shadow allocation unavailable"); return;
++        }
++        if (!mem.phys || !mem.kva || mem.actualSize < (unsigned long long)info.pitch * info.height) {
++            askFramebufferForVram(&mem,false); return;
++        }
++        bzero(mem.kva, mem.actualSize);
++        fVirtualScanout = mem;
++        ALOG("VirtIO shadow ready: %llu bytes",mem.actualSize);
++    }
 +    IONotifier *fRenderNote = nullptr;
 +    IOService *memoryProvider() const { return fFB ? fFB : fRender; }
 +    // Auto-go watches the published mask. Mark the virtual panel ready only
@@ -414,7 +438,7 @@ index 7e3ddbc..683f17d 100644
      IOService *volatile fFBs[kNvMaxFB] = {};
      unsigned fFBRegistered = 0;
      IOLock *fRegLock = nullptr;
-@@ -408,11 +425,16 @@ public:
+@@ -408,11 +449,16 @@ public:
          unsigned idx = 0;
          OSNumber *num = OSDynamicCast(OSNumber, newService->getProperty("IOFBDependentIndex"));
          if (num) idx = num->unsigned32BitValue();
@@ -432,7 +456,7 @@ index 7e3ddbc..683f17d 100644
              else { newService->release(); what = "DUPLICATE -- the first one keeps the slot"; }
          }
          newService->retain();
-@@ -561,6 +583,11 @@ public:
+@@ -561,6 +607,11 @@ public:
              char owner[64] = "none found";
              bool other = false;
              headlessDisplayOwner(owner, sizeof owner, &other);
@@ -444,7 +468,7 @@ index 7e3ddbc..683f17d 100644
              const bool early = other && headlessNoDisplayHere();
              if (!early && me->fHeadlessWaited < me->fHeadlessDeadlineSec) {
                  uint64_t when = 0;
-@@ -633,7 +660,14 @@ public:
+@@ -633,7 +684,14 @@ public:
                   when, i, *(const volatile uint8_t *)(p + 0x298), *(const volatile uint8_t *)(p + 0x282));
          }
      }
@@ -459,7 +483,7 @@ index 7e3ddbc..683f17d 100644
          unsigned added = 0;
          for (unsigned i = 0; i < kNvMaxFB; i++) {
              IOService *fb = fFBs[i];
-@@ -641,14 +675,14 @@ public:
+@@ -641,14 +699,14 @@ public:
                  // The Intel panel (index 4, NMIntelFB) does not wait for NVIDIA heads that never publish: a machine with one
                  // monitor publishes only head 0, and the walk stopped there, so the Intel head got no pipe (measured,
                  // published 0x11 registered 0x1). Pipes are found by their framebuffer pointer, not their number.
@@ -476,16 +500,18 @@ index 7e3ddbc..683f17d 100644
              unsigned b = fDM->getFramebufferCount();
              ALOG("  %s: calling found_framebuffer(%s index %u) -- count before %u", why, fb->getName(), i, b);
              fDM->found_framebuffer((IOFramebuffer *)fb);
-@@ -704,7 +738,7 @@ public:
+@@ -704,8 +762,9 @@ public:
      }
      bool registerFramebufferLocked(int how) {
          if (!fDM) { ALOG("registerFramebuffer(%d): no display machine", how); return false; }
 -        if (!fFB) { ALOG("registerFramebuffer(%d): no framebuffer has published yet", how); return false; }
 +        if (!fFB && !(hasVirtioPanel() && fRender)) { ALOG("registerFramebuffer(%d): no framebuffer has published yet", how); return false; }
          unsigned before = fDM->getFramebufferCount();
++        if (!before) prepareVirtualScanout();
          ALOG("registerFramebuffer(%d): framebuffer count before = %u", how, before);
          if (how == 2) {
-@@ -720,12 +754,13 @@ public:
+             if (before != 0) ALOG("  already %u -- refusing to re-run the family's sweep", before);
+@@ -720,12 +779,13 @@ public:
      }
      const OSSymbol *fSymAlloc = nullptr, *fSymFree = nullptr;
      IOReturn askFramebufferForVram(struct NVRMVramRequest *r, bool alloc) {
@@ -501,7 +527,7 @@ index 7e3ddbc..683f17d 100644
      }
      IOReturn askFramebufferForScanout(struct NVRMVramRequest *r, IOService *fb = nullptr) {
          if (!fb) fb = fFB;
-@@ -936,12 +971,17 @@ public:
+@@ -936,12 +996,17 @@ public:
                      im->release();
                      ALOG("watching for an Intel built-in panel (NMIntelFB) -> notifier %p", fIntelNote);
                  }
@@ -520,7 +546,32 @@ index 7e3ddbc..683f17d 100644
                  if (getProperty("MetalPluginName")) {
                      OSObject *mp = getProperty("MetalPluginName"); if (mp) mp->retain();
                      fMetalPlugin = mp;
-@@ -1529,7 +1569,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
+@@ -1153,6 +1218,10 @@ public:
+         gAccel = gAccelTab.primary();
+         publishPrimary();
+         IOGraphicsAccelerator2::stop(provider);
++        if (fVirtualScanout.handle) {
++            askFramebufferForVram(&fVirtualScanout,false);
++            fVirtualScanout.handle = nullptr;
++        }
+     }
+     virtual IOReturn callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) APPLE_KEXT_OVERRIDE;
+ };
+@@ -1185,6 +1254,13 @@ IOAccelMemory *NVDisplayPipe::initFramebufferResource(unsigned int index, IOAcce
+     for (unsigned i = 0; i < sizeof r; i++) ((volatile unsigned char *)&r)[i] = 0;
+     r.version = NVRM_VRAM_ABI_VERSION;
+     IOReturn ret = a->askFramebufferForScanout(&r, fb);
++    if (ret == kIOReturnSuccess && head == 4 && index == 0 && a->hasVirtioPanel() &&
++        !r.phys && r.kva && a->fVirtualScanout.handle &&
++        a->fVirtualScanout.actualSize >= (unsigned long long)r.pitch*r.height) {
++        r.phys = a->fVirtualScanout.phys;
++        r.actualSize = a->fVirtualScanout.actualSize;
++        ALOG("VirtIO pipe using persistent NVIDIA shadow");
++    }
+     if (ret == kIOReturnSuccess && r.kva && !r.phys) {
+         // Another GPU's panel (NMIntelFB on a laptop without a MUX): its scanout is Intel memory with a CPU mapping and
+         // no NVIDIA VRAM address. No vidmem may stand for it (addToAperture/getApertureMemoryDescriptor would hand
+@@ -1529,7 +1605,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
          // a frame of one flat colour, held back: the previous picture stays (nmflatskip)
          OSAddAtomic64(1, &gCntFlatHeld);
          return kIOReturnSuccess;
@@ -529,7 +580,7 @@ index 7e3ddbc..683f17d 100644
          OSAddAtomic64(1, &gCntIopSrcSurf); OSAddAtomic64(1, &gCntIopOk); OSAddAtomic64(1, &gCntIopOkHead[head]);
          return kIOReturnSuccess;
      } else if (s && gNmHybrid >= NMH_DMA && nvAccelHybridDma(this, fb, head, s)) {
-@@ -1584,7 +1624,16 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
+@@ -1584,7 +1660,16 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
      if (gNmHybrid >= NMH_OWNED && !q.phys && !fb->metaCast("NVRMNVDAFramebuffer") && !dst30
          && (srcFmt == NV_IOP_FMT_BGRA || srcFmt == NV_IOP_FMT_L10R))
          ownedDone = nvAccelHybridOwned(fb, head, src, w, h, pitch, from10, q.pitch);
@@ -547,7 +598,7 @@ index 7e3ddbc..683f17d 100644
          OSAddAtomic64(1, &gCntHyOwned);
      } else if (gNmHybrid >= NMH_COPY && !q.phys && !fb->metaCast("NVRMNVDAFramebuffer") && !dst30
          && (srcFmt == NV_IOP_FMT_BGRA || srcFmt == NV_IOP_FMT_L10R)) {
-@@ -1935,7 +1984,8 @@ static bool nvAccelRmHandles(NVAccel *owner, struct NVRMRmHandles *out)
+@@ -1935,7 +2020,8 @@ static bool nvAccelRmHandles(NVAccel *owner, struct NVRMRmHandles *out)
              ALOG("nvAccelRmHandles: no NVAccel instance yet -- too early"); }
          return false;
      }
@@ -557,7 +608,7 @@ index 7e3ddbc..683f17d 100644
          if (nvRmHandlesLogged < 8) { nvRmHandlesLogged++;
              ALOG("nvAccelRmHandles: no framebuffer has published yet -- will retry"); }
          return false;
-@@ -1949,7 +1999,7 @@ static bool nvAccelRmHandles(NVAccel *owner, struct NVRMRmHandles *out)
+@@ -1949,7 +2035,7 @@ static bool nvAccelRmHandles(NVAccel *owner, struct NVRMRmHandles *out)
      struct NVRMRmHandles h;
      nvAccelZero(&h, sizeof h);
      h.version = NVRM_GPUVA_ABI_VERSION;
