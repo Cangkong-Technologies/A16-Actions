@@ -1,9 +1,9 @@
 diff --git a/src/NMScanout.hpp b/src/NMScanout.hpp
 new file mode 100644
-index 0000000..34656ab
+index 0000000..695ab89
 --- /dev/null
 +++ b/src/NMScanout.hpp
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,147 @@
 +// Single worker owns the virtqueue. Producer writes only the CPU aperture.
 +#pragma once
 +#ifndef NMV_HOST_TEST
@@ -50,8 +50,8 @@ index 0000000..34656ab
 +
 +    static void flush(thread_call_param_t arg, thread_call_param_t) {
 +        auto *s = static_cast<NMScanout *>(arg);
-+        if (s->failed) return;
 +        IOLockLock(s->lock);
++        if (s->failed) { IOLockUnlock(s->lock); return; }
 +        const auto seq = s->produced;
 +        // Mirror software drawing before the first GPU frame. Once the pipe runs,
 +        // only transfer new frames. If QEMU falls behind, snapshot the latest one.
@@ -86,6 +86,7 @@ index 0000000..34656ab
 +        ++s->transfers;
 +        if (seq) ++s->gpuFlushes;
 +        if (s->transfers == 1 || firstFrame || (seq ? !(s->gpuFlushes % 60) : !(s->transfers % 60))) {
++            s->owner->setProperty("NMVirtioSampleUs",us(),64);
 +            s->owner->setProperty("NMVirtioSnapshotUs",s->snapshotUs,64);
 +            s->owner->setProperty("NMVirtioTransferUs",s->transferUs,64);
 +            s->owner->setProperty("NMVirtioFlushUs",s->flushUs,64);
@@ -109,11 +110,14 @@ index 0000000..34656ab
 +    }
 +    void tick() { if (work) thread_call_enter(work); }
 +    void stop() {
-+        // VBL has already stopped. Drain the only submitter before device reset.
-+        if (work) {
-+            thread_call_cancel(work);
-+            while (!thread_call_free(work)) { thread_call_cancel(work); IOSleep(5); }
-+            work = nullptr;
++        // VBL has stopped. Detach under the producer lock, then drain outside it.
++        if (lock) IOLockLock(lock);
++        thread_call_t old = work;
++        work = nullptr;
++        if (lock) IOLockUnlock(lock);
++        if (old) {
++            thread_call_cancel(old);
++            while (!thread_call_free(old)) { thread_call_cancel(old); IOSleep(5); }
 +        }
 +        device.free();
 +        if (lock) IOLockLock(lock);
@@ -132,12 +136,17 @@ index 0000000..34656ab
 +        IOLockLock(lock);
 +        // The console aperture is writable by software, even after a GPU submit.
 +        auto *pending = backing ? static_cast<unsigned *>(backing->getBytesNoCopy()) : nullptr;
-+        bool ok = !failed && backing && pending;
++        bool ok = !failed && work && backing && pending;
 +        if (ok && frame.pixels && frame.width==width && frame.height==height &&
 +            frame.pitch==width*4 && frame.format==NV_IOP_FMT_BGRA)
 +            memcpy(pending,const_cast<const unsigned *>(frame.pixels),bytes);
 +        else if (ok) ok=nmvCopy(pending,width,height,frame);
-+        if (ok) ++produced;
++        if (ok) {
++            ++produced;
++            // Wake on a completed frame, not just the next 60 Hz heartbeat.
++            // THREAD_CALL_OPTIONS_ONCE serializes the callbacks. VBL remains a fallback.
++            thread_call_enter(work);
++        }
 +        IOLockUnlock(lock);
 +        return ok;
 +    }

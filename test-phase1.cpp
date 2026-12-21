@@ -29,8 +29,10 @@ static void IOSleep(int) {}
 struct Call { void (*fn)(void *,void *); void *arg; };
 using thread_call_t=Call *;
 static Call *thread_call_allocate_with_options(void (*fn)(void *,void *),void *p,int,int) { return new Call{fn,p}; }
-static void thread_call_enter(Call *c) { c->fn(c->arg,nullptr); }
-static void thread_call_cancel(Call *) {}
+static Call *queued=nullptr;
+static void thread_call_enter(Call *c) { assert(!queued || queued==c); queued=c; }
+static void thread_call_cancel(Call *c) { if (queued==c) queued=nullptr; }
+static void drain() { assert(queued); auto *c=queued; queued=nullptr; c->fn(c->arg,nullptr); }
 static bool thread_call_free(Call *c) { delete c; return true; }
 struct IOBufferMemoryDescriptor {
     std::vector<unsigned> mem;
@@ -76,15 +78,15 @@ int main() {
     assert(!nmvCopy(dst.data(),1920,1080,f));
     IOService owner; IOPCIDevice pci; NMScanout output;
     assert(output.start(&owner,&pci,w,h));
-    output.tick(); assert(flushes==1 && !guards);
+    output.tick(); drain(); assert(flushes==1 && !guards);
     assert(output.present(f)); src[(h-1)*p+w-1]=42; assert(output.present(f));
-    src[(h-1)*p+w-1]=43; static_cast<unsigned *>(output.pixels())[w*h-1]=44; output.tick(); output.tick();
+    src[(h-1)*p+w-1]=43; static_cast<unsigned *>(output.pixels())[w*h-1]=44; drain(); output.tick(); drain();
     assert(last==42 && guards==1 && flushes==2);
     f.format=NV_IOP_FMT_L10R; src[(h-1)*p+w-1]=1023u<<20;
-    assert(output.present(f)); output.tick(); assert(last==0xffff0000);
+    assert(output.present(f)); drain(); assert(last==0xffff0000);
     f.format=NV_IOP_FMT_RGHA; f.pitch*=2; src[2*((h-1)*p+w-1)]=0x3c000000;
-    assert(output.present(f)); output.tick(); assert(last==0xff00ff00 && guards==1);
-    fail=true; assert(output.present(f)); output.tick(); output.tick();
+    assert(output.present(f)); drain(); assert(last==0xff00ff00 && guards==1);
+    fail=true; assert(output.present(f)); drain(); output.tick(); drain();
     assert(!output.present(f) && transfers==5 && flushes==4);
     output.stop(); assert(!output.present(f));
     puts("PASS: 1440p stride/guards, formats, routing, latest frame, idle, transfer failure and stop");
