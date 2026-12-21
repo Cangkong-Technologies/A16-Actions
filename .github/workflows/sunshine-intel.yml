@@ -53,16 +53,15 @@ jobs:
       - name: Package application
         working-directory: Sunshine
         run: |
-          cpack -G DragNDrop --config build/CPackConfig.cmake
-          dmg=build/cpack_artifacts/Sunshine.dmg
-          test -s "$dmg"
-          hdiutil verify "$dmg"
-          shasum -a 256 "$dmg"
+          cmake --install build --prefix "$PWD/stage" --component Runtime
+          test -x stage/Sunshine.app/Contents/MacOS/Sunshine
+          tar -C stage -czf Sunshine-A16.tar.gz Sunshine.app
+          shasum -a 256 Sunshine-A16.tar.gz
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: Sunshine-A16-Intel-test
           path: |
-            Sunshine/build/cpack_artifacts/Sunshine.dmg
+            Sunshine/Sunshine-A16.tar.gz
             Sunshine-A16-llrc.patch
             Sunshine/LICENSE*
             .github/workflows/sunshine-intel.yml
