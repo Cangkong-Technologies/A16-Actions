@@ -8,11 +8,17 @@ on:
         options: [all, panel]
         default: all
         required: true
+      host:
+        description: Build runner
+        type: choice
+        options: [macos-15, macos-15-intel]
+        default: macos-15
+        required: true
 permissions:
   contents: read
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: ${{ inputs.host || 'macos-15' }}
     timeout-minutes: 30
     env:
       DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
