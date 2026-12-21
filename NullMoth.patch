@@ -84,7 +84,7 @@ index 9ae507f..e172809 100755
  echo "kmod_info:    $(nm "$K/Contents/MacOS/$NAME" | grep -c "_kmod_info")"
  echo "metaclasses:  $(nm "$K/Contents/MacOS/$NAME" | grep -c "gMetaClass")"
 diff --git a/kexts/NMGopFB/gopfb.cpp b/kexts/NMGopFB/gopfb.cpp
-index c60ab9f..75af049 100644
+index c60ab9f..8bd9532 100644
 --- a/kexts/NMGopFB/gopfb.cpp
 +++ b/kexts/NMGopFB/gopfb.cpp
 @@ -36,6 +36,12 @@
@@ -214,7 +214,7 @@ index c60ab9f..75af049 100644
  }
  
  // Finds the firmware framebuffer, checks it against this GPU's BARs and maps it write-combined.
-@@ -231,15 +302,47 @@ bool NMGopFB::adoptFirmwareFramebuffer(IOPCIDevice *pci)
+@@ -231,15 +302,55 @@ bool NMGopFB::adoptFirmwareFramebuffer(IOPCIDevice *pci)
  bool NMGopFB::start(IOService *provider)
  {
      IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
@@ -237,6 +237,14 @@ index c60ab9f..75af049 100644
 +    }
 +    fPhys = fOutput.address();
 +    setProperty(NMV_PROPERTY, kOSBooleanTrue);
++    // Synthetic fixed 60 Hz raster. The K5 link and scaler replies consume
++    // these thirteen words, including millihertz and explicit sync polarity.
++    const UInt32 ht = small ? 2200 : 2720, vt = small ? 1125 : 1481;
++    const UInt32 words[13] = {0x4b350001u, ht * vt * 60u, fWidth,
++        fWidth + (small ? 88u : 48u), fWidth + (small ? 132u : 80u), ht,
++        fHeight, fHeight + (small ? 4u : 3u), fHeight + (small ? 9u : 8u), vt,
++        60000u, 1u, small ? 1u : 0u};
++    setProperty("NVRMTiming", (void *)words, sizeof words);
 +#else
      pci->setMemoryEnable(true);
      if (!adoptFirmwareFramebuffer(pci)) return false;
@@ -263,7 +271,7 @@ index c60ab9f..75af049 100644
      GFBLOG("hybrid: provider NMGopFB %ux%u pitch %u level %d (CPU-mapped scanout, no VRAM)", fWidth, fHeight, fRowBytes, fHyLevel);
      setProperty("NMGopFBHybridLevel", (unsigned long long)fHyLevel, 32);
      setProperty("built-in", kOSBooleanTrue);
-@@ -253,6 +356,10 @@ void NMGopFB::stop(IOService *provider)
+@@ -253,6 +364,10 @@ void NMGopFB::stop(IOService *provider)
  {
      fStopping = true;
      if (fVblTimer) { thread_call_cancel(fVblTimer); while (!thread_call_free(fVblTimer)) { thread_call_cancel(fVblTimer); IOSleep(5); } fVblTimer = nullptr; }
@@ -274,7 +282,7 @@ index c60ab9f..75af049 100644
      OSSafeReleaseNULL(fSurfMap);
      IOFramebuffer::stop(provider);
  }
-@@ -289,6 +396,12 @@ IOReturn NMGopFB::getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPix
+@@ -289,6 +404,12 @@ IOReturn NMGopFB::getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPix
  // refused with a reason, so the accelerator copies.
  IOReturn NMGopFB::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4)
  {
@@ -287,7 +295,7 @@ index c60ab9f..75af049 100644
      if (fn && fn->isEqualTo(NMH_FN_IMPORT)) {
          NMHybridReq *q = (NMHybridReq *)p1;
          if (!q || q->version != NMH_ABI_VERSION) return kIOReturnBadArgument;
-@@ -299,8 +412,13 @@ IOReturn NMGopFB::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1,
+@@ -299,8 +420,13 @@ IOReturn NMGopFB::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1,
      if (fn && fn->isEqualTo(NVRM_VRAM_FN_SCANOUT)) {
          NVRMVramRequest *r = (NVRMVramRequest *)p1;
          if (!r || r->version != NVRM_VRAM_ABI_VERSION) return kIOReturnBadArgument;
