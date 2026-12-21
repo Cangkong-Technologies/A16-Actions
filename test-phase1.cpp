@@ -110,8 +110,19 @@ int main() {
     drain(); assert(last==0xff00ff00 && queued);
     insideTransfer=nullptr;
     drain(); assert(last==0xffff0000 && !queued);
+    // During transfer of slot zero the next CE job must receive slot one.
+    assert(output.present(f));
+    insideTransfer=[](){
+        const unsigned long long *p2=nullptr; unsigned n2=0;
+        assert(driver->acquire(2560,1440,10240,&p2,&n2));
+        assert(n2==3600 && p2[0]==3601*4096ull);
+        assert(driver->completeDma(true,false));
+    };
+    drain(); assert(queued && last==0xffff0000);
+    insideTransfer=nullptr;
+    drain(); assert(!queued && flushes==9);
     fail=true; assert(output.present(f)); drain(); output.tick(); assert(!queued);
-    assert(!output.present(f) && transfers==8 && flushes==7);
+    assert(!output.present(f) && transfers==10 && flushes==9);
     output.stop(); assert(!output.present(f));
     single=true; fail=false; transfers=flushes=0;
     NMScanout fallback;
@@ -120,5 +131,5 @@ int main() {
     assert(fallback.acquire(w,h,w*4,&pages,&count) && pages[3599]==3600*4096ull);
     assert(fallback.completeDma(true,false)); drain();
     assert(flushes==2);
-    puts("PASS: 1440p stride/guards, formats, routing, latest frame, idle, transfer failure and stop");
+    puts("PASS: 1440p stride/guards, formats, routing, CPU and DMA overlap, single slot, idle, transfer failure and stop");
 }
