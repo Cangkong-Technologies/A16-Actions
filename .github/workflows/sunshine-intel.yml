@@ -9,7 +9,7 @@ permissions:
 jobs:
   build:
     runs-on: macos-15-intel
-    timeout-minutes: 30
+    timeout-minutes: 50
     env:
       HOMEBREW_NO_AUTO_UPDATE: '1'
     steps:
@@ -31,18 +31,28 @@ jobs:
         with:
           python-version: '3.14'
       - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4
+      - name: Install missing dependencies
+        run: |
+          cmake --version
+          pkg-config --version
+          for dep in openssl@3 miniupnpc opus; do
+            brew list --versions "$dep" || brew install "$dep"
+          done
+      - name: Configure headless Intel application
+        working-directory: Sunshine
+        run: |
+          uv sync --locked --python 3.14 --no-python-downloads --no-install-project
+          cmake -S . -B build -DBUILD_DOCS=OFF -DBUILD_TESTS=OFF -DBUILD_WERROR=OFF \
+            -DCMAKE_BUILD_TYPE=Release -DSUNSHINE_ENABLE_TRAY=OFF \
+            -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" -DOpus_ROOT_DIR="$(brew --prefix opus)" \
+            -DSUNSHINE_PUBLISHER_NAME="A16 local experiment" -DAPPLE_CODESIGN_IDENTITY=""
       - name: Build Intel application
         working-directory: Sunshine
         run: |
-          brew install cmake pkgconf icu4c@78 miniupnpc openssl@3 opus qtbase qtsvg
-          uv sync --locked --python 3.14 --no-python-downloads --no-install-project
-          cmake -S . -B build -DBUILD_DOCS=OFF -DBUILD_TESTS=OFF -DBUILD_WERROR=OFF \
-            -DCMAKE_BUILD_TYPE=Release -DICU_ROOT="$(brew --prefix icu4c@78)" \
-            -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" -DOpus_ROOT_DIR="$(brew --prefix opus)" \
-            -DQt6_DIR="$(brew --prefix qtbase)/lib/cmake/Qt6" \
-            -DQt6Svg_DIR="$(brew --prefix qtsvg)/lib/cmake/Qt6Svg" \
-            -DSUNSHINE_PUBLISHER_NAME="A16 local experiment" -DAPPLE_CODESIGN_IDENTITY=""
           cmake --build build -j "$(sysctl -n hw.ncpu)"
+      - name: Package application
+        working-directory: Sunshine
+        run: |
           cpack -G DragNDrop --config build/CPackConfig.cmake
           ls -lh *.dmg
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
