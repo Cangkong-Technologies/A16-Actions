@@ -1,10 +1,10 @@
 diff --git a/src/NMScanout.hpp b/src/NMScanout.hpp
 new file mode 100644
-index 0000000..b8bbe66
+index 0000000..c28dc86
 --- /dev/null
 +++ b/src/NMScanout.hpp
-@@ -0,0 +1,180 @@
-+// Single worker owns the virtqueue. Producer writes only the CPU aperture.
+@@ -0,0 +1,217 @@
++// Single worker owns the virtqueue. CPU and CE submissions share one backing.
 +#pragma once
 +#ifndef NMV_HOST_TEST
 +#include "VirtioGPUDevice.hpp"
@@ -24,6 +24,16 @@ index 0000000..b8bbe66
 +    unsigned long long captured = 0;
 +    unsigned long long pages[3600] = {}; // 2560*1440*4 / 4096
 +    uint64_t snapshotUs = 0, transferUs = 0, flushUs = 0;
++    uint64_t dmaStart = 0, readyAt = 0, lastReady = 0, lastDone = 0;
++    uint64_t dmaUs = 0, dmaFrames = 0, queueUs = 0;
++    uint64_t readyLate = 0, doneLate = 0, dmaLate = 0, workerLate = 0;
++    void publish() {
++        readyAt=us();
++        if (lastReady && readyAt-lastReady >= 25000) ++readyLate;
++        lastReady=readyAt;
++        ++produced;
++        thread_call_enter(work);
++    }
 +    static uint64_t us() {
 +#ifdef NMV_HOST_TEST
 +        return 0;
@@ -59,6 +69,9 @@ index 0000000..b8bbe66
 +        // only transfer new frames. If QEMU falls behind, snapshot the latest one.
 +        if (seq && seq == s->shown) { IOLockUnlock(s->lock); return; }
 +        uint64_t t=us();
++        const uint64_t ready=s->readyAt;
++        const uint64_t dmaTime=s->dmaUs, dmaCount=s->dmaFrames;
++        const uint64_t lateInput=s->readyLate, lateDma=s->dmaLate;
 +        if (!seq) memcpy(s->backing->getBytesNoCopy(), s->screen->getBytesNoCopy(), s->bytes);
 +        const uint64_t copied=us();
 +        // QEMU reads backing until TRANSFER completes. FLUSH uses the host resource.
@@ -75,10 +88,15 @@ index 0000000..b8bbe66
 +            IOLog("NMGopFB: virtio transfer/flush failed, submissions stopped\n");
 +            return;
 +        }
++        const uint64_t done=us();
 +        if (seq) {
++            s->queueUs += t-ready;
++            if (done-ready >= 16667) ++s->workerLate;
++            if (s->lastDone && done-s->lastDone >= 25000) ++s->doneLate;
++            s->lastDone=done;
 +            s->snapshotUs += copied-t;
 +            s->transferUs += sentAt-copied;
-+            s->flushUs += us()-sentAt;
++            s->flushUs += done-sentAt;
 +        }
 +        const bool firstFrame = seq && !s->shown;
 +        if (firstFrame) {
@@ -89,7 +107,14 @@ index 0000000..b8bbe66
 +        ++s->transfers;
 +        if (seq) ++s->gpuFlushes;
 +        if (s->transfers == 1 || firstFrame || (seq ? !(s->gpuFlushes % 60) : !(s->transfers % 60))) {
-+            s->owner->setProperty("NMVirtioSampleUs",us(),64);
++            s->owner->setProperty("NMVirtioSampleUs",done,64);
++            s->owner->setProperty("NMVirtioDmaUs",dmaTime,64);
++            s->owner->setProperty("NMVirtioDmaFrames",dmaCount,64);
++            s->owner->setProperty("NMVirtioQueueUs",s->queueUs,64);
++            s->owner->setProperty("NMVirtioDmaLate",lateDma,64);
++            s->owner->setProperty("NMVirtioReadyLate",lateInput,64);
++            s->owner->setProperty("NMVirtioDoneLate",s->doneLate,64);
++            s->owner->setProperty("NMVirtioWorkerLate",s->workerLate,64);
 +            s->owner->setProperty("NMVirtioSnapshotUs",s->snapshotUs,64);
 +            s->owner->setProperty("NMVirtioTransferUs",s->transferUs,64);
 +            s->owner->setProperty("NMVirtioFlushUs",s->flushUs,64);
@@ -121,6 +146,7 @@ index 0000000..b8bbe66
 +        bool ok=work && backing && !failed && !writing && produced==captured;
 +        if (ok) {
 +            writing=true;
++            dmaStart=us();
 +            *out=pages;
 +            *count=bytes/4096;
 +        }
@@ -134,11 +160,23 @@ index 0000000..b8bbe66
 +        writing=false;
 +        if (timedOut) { failed=true; quarantined=true; }
 +        bool ok=work && !failed;
-+        if (ok && presentFrame) { ++produced; thread_call_enter(work); }
++        if (ok && presentFrame) {
++            uint64_t elapsed=us()-dmaStart;
++            dmaUs+=elapsed;
++            ++dmaFrames;
++            if (elapsed>=16667) ++dmaLate;
++            publish();
++        }
 +        IOLockUnlock(lock);
 +        return ok;
 +    }
-+    void tick() { if (work) thread_call_enter(work); }
++    void tick() {
++        // Never block VBL behind TRANSFER. Producers signal every completed write.
++        if (!lock || !IOLockTryLock(lock)) return;
++        if (work && !failed && !writing && (!produced || produced!=captured))
++            thread_call_enter(work);
++        IOLockUnlock(lock);
++    }
 +    void stop() {
 +        // VBL has stopped. Detach under the producer lock, then drain outside it.
 +        if (lock) IOLockLock(lock);
@@ -175,10 +213,9 @@ index 0000000..b8bbe66
 +            memcpy(pending,const_cast<const unsigned *>(frame.pixels),bytes);
 +        else if (ok) ok=nmvCopy(pending,width,height,frame);
 +        if (ok) {
-+            ++produced;
 +            // Wake on a completed frame, not just the next 60 Hz heartbeat.
 +            // THREAD_CALL_OPTIONS_ONCE serializes the callbacks. VBL remains a fallback.
-+            thread_call_enter(work);
++            publish();
 +        }
 +        IOLockUnlock(lock);
 +        return ok;

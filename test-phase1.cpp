@@ -81,7 +81,7 @@ int main() {
     assert(output.start(&owner,&pci,w,h));
     output.tick(); drain(); assert(flushes==1 && !guards);
     assert(output.present(f)); src[(h-1)*p+w-1]=42; assert(output.present(f));
-    src[(h-1)*p+w-1]=43; static_cast<unsigned *>(output.pixels())[w*h-1]=44; drain(); output.tick(); drain();
+    src[(h-1)*p+w-1]=43; static_cast<unsigned *>(output.pixels())[w*h-1]=44; drain(); output.tick(); assert(!queued);
     assert(last==42 && guards==1 && flushes==2);
     f.format=NV_IOP_FMT_L10R; src[(h-1)*p+w-1]=1023u<<20;
     assert(output.present(f)); drain(); assert(last==0xffff0000);
@@ -91,13 +91,13 @@ int main() {
     assert(!output.acquire(w,h,0,&pages,&count));
     assert(output.acquire(w,h,w*4,&pages,&count) && count==3600 && pages[3599]==3600*4096ull);
     assert(!output.acquire(w,h,w*4,&pages,&count));
-    output.tick(); drain(); assert(flushes==4 && !output.present(f));
+    output.tick(); assert(!queued && flushes==4 && !output.present(f));
     assert(output.completeDma(false,false) && !queued);
     assert(output.acquire(w,h,w*4,&pages,&count));
     assert(output.completeDma(true,false) && queued);
     assert(!output.acquire(w,h,w*4,&pages,&count));
     drain(); assert(flushes==5);
-    fail=true; assert(output.present(f)); drain(); output.tick(); drain();
+    fail=true; assert(output.present(f)); drain(); output.tick(); assert(!queued);
     assert(!output.present(f) && transfers==6 && flushes==5);
     output.stop(); assert(!output.present(f));
     puts("PASS: 1440p stride/guards, formats, routing, latest frame, idle, transfer failure and stop");
