@@ -1,9 +1,9 @@
 diff --git a/src/NMScanout.hpp b/src/NMScanout.hpp
 new file mode 100644
-index 0000000..dc6f0e1
+index 0000000..34656ab
 --- /dev/null
 +++ b/src/NMScanout.hpp
-@@ -0,0 +1,150 @@
+@@ -0,0 +1,138 @@
 +// Single worker owns the virtqueue. Producer writes only the CPU aperture.
 +#pragma once
 +#ifndef NMV_HOST_TEST
@@ -21,7 +21,6 @@ index 0000000..dc6f0e1
 +    unsigned long long produced = 0, shown = 0, transfers = 0;
 +    unsigned long long gpuFlushes = 0;
 +    bool failed = false;
-+    unsigned *pending = nullptr;
 +    uint64_t snapshotUs = 0, transferUs = 0, flushUs = 0;
 +    static uint64_t us() {
 +#ifdef NMV_HOST_TEST
@@ -58,10 +57,12 @@ index 0000000..dc6f0e1
 +        // only transfer new frames. If QEMU falls behind, snapshot the latest one.
 +        if (seq && seq == s->shown) { IOLockUnlock(s->lock); return; }
 +        uint64_t t=us();
-+        memcpy(s->backing->getBytesNoCopy(), seq ? s->pending : s->screen->getBytesNoCopy(), s->bytes);
++        if (!seq) memcpy(s->backing->getBytesNoCopy(), s->screen->getBytesNoCopy(), s->bytes);
 +        const uint64_t copied=us();
-+        IOLockUnlock(s->lock);
++        // QEMU reads backing until TRANSFER completes. FLUSH uses the host resource.
 +        bool sent=s->device.transferToHost(1, s->width, s->height);
++        if (!sent) s->failed = true;
++        IOLockUnlock(s->lock);
 +        const uint64_t sentAt=us();
 +        if (!sent || !s->device.flushResource(1, s->width, s->height)) {
 +            IOLockLock(s->lock);
@@ -121,13 +122,6 @@ index 0000000..dc6f0e1
 +    }
 +    ~NMScanout() {
 +        stop();
-+        if (pending) {
-+#ifdef NMV_HOST_TEST
-+            delete[] pending;
-+#else
-+            IOFree(pending,bytes);
-+#endif
-+        }
 +        if (screen) { screen->complete(); screen->release(); screen = nullptr; }
 +        if (lock) { IOLockFree(lock); lock = nullptr; }
 +    }
@@ -137,13 +131,7 @@ index 0000000..dc6f0e1
 +        if (!lock) return false;
 +        IOLockLock(lock);
 +        // The console aperture is writable by software, even after a GPU submit.
-+        if (!pending && backing && !failed) {
-+#ifdef NMV_HOST_TEST
-+            pending = new unsigned[bytes/4];
-+#else
-+            pending = static_cast<unsigned *>(IOMalloc(bytes));
-+#endif
-+        }
++        auto *pending = backing ? static_cast<unsigned *>(backing->getBytesNoCopy()) : nullptr;
 +        bool ok = !failed && backing && pending;
 +        if (ok && frame.pixels && frame.width==width && frame.height==height &&
 +            frame.pitch==width*4 && frame.format==NV_IOP_FMT_BGRA)

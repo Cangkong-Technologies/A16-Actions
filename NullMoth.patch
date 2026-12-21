@@ -33,7 +33,7 @@ index c114180..24dbd5e 100644
  rm -rf "$B/cmds"; mkdir -p "$B/cmds"; awk -v d="$B/cmds" '{ f = d "/" NR ".sh"; print > f; close(f) }' "$O/compile_cmds.sh"
  seq 1 "$n" | xargs -P "$JOBS" -I{} bash -c 'bash "'"$B"'/cmds/{}.sh" 2> "'"$O"'/.err/{}.txt" || echo "FAIL {}"' > "$B/fails.txt"
 diff --git a/kexts/NMGopFB/build.sh b/kexts/NMGopFB/build.sh
-index 9ae507f..e172809 100755
+index 9ae507f..f493904 100755
 --- a/kexts/NMGopFB/build.sh
 +++ b/kexts/NMGopFB/build.sh
 @@ -16,6 +16,14 @@ CFLAGS=( -arch x86_64 -fapple-kext -mkernel -nostdinc -I"$KHDR" -I"$SRC" -I"$SRC
@@ -51,7 +51,7 @@ index 9ae507f..e172809 100755
  xcrun clang++ "${CFLAGS[@]}" -c "$SRC/gopfb.cpp" -o "$OUT/$NAME.o" 2> "$E"
  rc=$?
  if [ $rc -ne 0 ]; then
-@@ -28,11 +36,29 @@ bash "$SRC/../../build/warn_ceiling.sh" nmgopfb "$(grep -c ": warning:" "$E")" "
+@@ -28,11 +36,31 @@ bash "$SRC/../../build/warn_ceiling.sh" nmgopfb "$(grep -c ": warning:" "$E")" "
  K="$OUT/$NAME.kext"
  mkdir -p "$K/Contents/MacOS"
  xcrun clang++ -arch x86_64 -mmacosx-version-min="$MIN" -fapple-kext -nostdlib \
@@ -71,6 +71,8 @@ index 9ae507f..e172809 100755
 +    pb 'Copy :IOKitPersonalities:NMGopFB-AMD :IOKitPersonalities:NMVirtioTransport'
 +    pb 'Set :IOKitPersonalities:NMVirtioTransport:IOClass NMVirtioTransport'
 +    pb 'Set :IOKitPersonalities:NMVirtioTransport:IOProbeScore 61000'
++    # The transport is identified by PCI ID even when OC marks it as non-display.
++    pb 'Delete :IOKitPersonalities:NMVirtioTransport:IOPCIClassMatch'
 +    pb 'Add :IOKitPersonalities:NMVirtioNub dict'
 +    pb 'Add :IOKitPersonalities:NMVirtioNub:CFBundleIdentifier string com.nullmoth.NMGopFB'
 +    pb 'Add :IOKitPersonalities:NMVirtioNub:IOProviderClass string NVRMDisplay'
@@ -392,7 +394,7 @@ index f1cb1d8..98a2858 100644
          IOAccelResource2 *src = nvAccelResHasContent(a2) ? a2
                                : nvAccelResHasContent(a1) ? a1 : nullptr;
 diff --git a/kexts/NVRM/accel/nvrm-accel.cpp b/kexts/NVRM/accel/nvrm-accel.cpp
-index 7e3ddbc..9928cca 100644
+index 7e3ddbc..07bc7ae 100644
 --- a/kexts/NVRM/accel/nvrm-accel.cpp
 +++ b/kexts/NVRM/accel/nvrm-accel.cpp
 @@ -51,6 +51,7 @@ class NVAccel;
@@ -618,17 +620,18 @@ index 7e3ddbc..9928cca 100644
          OSAddAtomic64(1, &gCntHyOwned);
      } else if (gNmHybrid >= NMH_COPY && !q.phys && !fb->metaCast("NVRMNVDAFramebuffer") && !dst30
          && (srcFmt == NV_IOP_FMT_BGRA || srcFmt == NV_IOP_FMT_L10R)) {
-@@ -1666,6 +1752,9 @@ static int nvaccelfb_sysctl SYSCTL_HANDLER_ARGS
+@@ -1666,6 +1752,10 @@ static int nvaccelfb_sysctl SYSCTL_HANDLER_ARGS
  SYSCTL_PROC(_debug, OID_AUTO, nvaccelfb, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
              NULL, 0, nvaccelfb_sysctl, "I",
              "register the NVIDIA framebuffer with the accelerator display machine (1 = found_framebuffer, 2 = family sweep)");
 +static SInt64 gVio_swap, gVio_ce, gVio_present, gVio_wait, gVio_drop;
-+static int gVioSource = 2;
++// Sequoia sends empty companion swaps. Neither argument is always valid.
++static int gVioSource = 0;
 +SYSCTL_INT(_debug, OID_AUTO, nmvio_source, CTLFLAG_RW | CTLFLAG_LOCKED, &gVioSource, 0, "VirtIO swap source: 0 probe, 1 first, 2 second");
  #define NVACCEL_CNT(nm, var, desc) SYSCTL_QUAD(_debug, OID_AUTO, nm, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&var, desc)
  NVACCEL_CNT(nvaccel_vm_alloc,         gCntVmAlloc,        "NVVidMemory::allocPhysical successes");
  NVACCEL_CNT(nvaccel_vm_alloc_bytes,   gCntVmAllocBytes,   "bytes of VRAM granted to NVVidMemory");
-@@ -1721,6 +1810,11 @@ NVACCEL_CNT(nmhybrid_owned,        gCntHyOwned,        "hybrid: frames written i
+@@ -1721,6 +1811,11 @@ NVACCEL_CNT(nmhybrid_owned,        gCntHyOwned,        "hybrid: frames written i
  NVACCEL_CNT(nmhybrid_dma,          gCntHyDma,          "hybrid: frames the copy engine wrote straight into the panel driver's buffers");
  NVACCEL_CNT(nmhybrid_dma_timeouts, gCntHyDmaTimeout,   "hybrid: copy-engine frames that timed out (buffer quarantined)");
  NVACCEL_CNT(nmflat_held,            gCntFlatHeld,       "frames of one flat colour held back from the flip (nmflatskip)");
@@ -640,7 +643,7 @@ index 7e3ddbc..9928cca 100644
  NVACCEL_CNT(nmhybrid_frames,        gCntHyFrames,       "hybrid: frames presented by copy to another GPU's panel");
  NVACCEL_CNT(nmhybrid_words,         gCntHyWords,        "hybrid: pixels stored to the other GPU's scan-out");
  NVACCEL_CNT(nmhybrid_words_skipped, gCntHyWordsSkipped, "hybrid: pixels not stored because they had not changed");
-@@ -1910,6 +2004,12 @@ static void nvaccelInstallSysctl(void)
+@@ -1910,6 +2005,12 @@ static void nvaccelInstallSysctl(void)
      sysctl_register_oid(&sysctl__debug_nmflat_held);
      sysctl_register_oid(&sysctl__debug_nmhybrid_p2p); sysctl_register_oid(&sysctl__debug_nmhybrid_owned); sysctl_register_oid(&sysctl__debug_nmhybrid_dma); sysctl_register_oid(&sysctl__debug_nmhybrid_dma_timeouts);
      sysctl_register_oid(&sysctl__debug_nmhybrid);
@@ -653,7 +656,7 @@ index 7e3ddbc..9928cca 100644
      sysctl_register_oid(&sysctl__debug_nmhybrid_frames);        sysctl_register_oid(&sysctl__debug_nmhybrid_words);
      sysctl_register_oid(&sysctl__debug_nmhybrid_words_skipped); sysctl_register_oid(&sysctl__debug_nmhybrid_flips);
      sysctl_register_oid(&sysctl__debug_nmhybrid_import_fail);
-@@ -1935,7 +2035,8 @@ static bool nvAccelRmHandles(NVAccel *owner, struct NVRMRmHandles *out)
+@@ -1935,7 +2036,8 @@ static bool nvAccelRmHandles(NVAccel *owner, struct NVRMRmHandles *out)
              ALOG("nvAccelRmHandles: no NVAccel instance yet -- too early"); }
          return false;
      }
@@ -663,7 +666,7 @@ index 7e3ddbc..9928cca 100644
          if (nvRmHandlesLogged < 8) { nvRmHandlesLogged++;
              ALOG("nvAccelRmHandles: no framebuffer has published yet -- will retry"); }
          return false;
-@@ -1949,7 +2050,7 @@ static bool nvAccelRmHandles(NVAccel *owner, struct NVRMRmHandles *out)
+@@ -1949,7 +2051,7 @@ static bool nvAccelRmHandles(NVAccel *owner, struct NVRMRmHandles *out)
      struct NVRMRmHandles h;
      nvAccelZero(&h, sizeof h);
      h.version = NVRM_GPUVA_ABI_VERSION;
@@ -672,7 +675,7 @@ index 7e3ddbc..9928cca 100644
      sym->release();
      if (r != kIOReturnSuccess || !h.kapiDevice) {
          if (nvRmHandlesLogged < 8) { nvRmHandlesLogged++;
-@@ -3185,7 +3286,7 @@ bool nvAccelResHasContent(IOAccelResource2 *res)
+@@ -3185,7 +3287,7 @@ bool nvAccelResHasContent(IOAccelResource2 *res)
      const unsigned w     = *(const volatile unsigned short *)(r + kNvResWidth);
      const unsigned h     = *(const volatile unsigned short *)(r + kNvResHeight);
      const unsigned pitch = *(const volatile unsigned int   *)(r + 0xb8);
@@ -681,7 +684,7 @@ index 7e3ddbc..9928cca 100644
      const volatile unsigned int *px = (const volatile unsigned int *)vm->fKva;
      const unsigned ppr = pitch / 4;
      for (unsigned iy = 1; iy <= 4; iy++)
-@@ -3208,13 +3309,100 @@ void nvAccelSwapProbe(IOAccelResource2 *a1, IOAccelResource2 *a2)
+@@ -3208,13 +3310,100 @@ void nvAccelSwapProbe(IOAccelResource2 *a1, IOAccelResource2 *a2)
  static unsigned nvFlipWhy = 0;
  #define NVFLIPWHY(...) do { if (nvFlipWhy < 20) { nvFlipWhy++; ALOG(__VA_ARGS__); } } while (0)
  
