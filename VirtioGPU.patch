@@ -1,9 +1,9 @@
 diff --git a/src/NMScanout.hpp b/src/NMScanout.hpp
 new file mode 100644
-index 0000000..c28dc86
+index 0000000..b30eeee
 --- /dev/null
 +++ b/src/NMScanout.hpp
-@@ -0,0 +1,217 @@
+@@ -0,0 +1,250 @@
 +// Single worker owns the virtqueue. CPU and CE submissions share one backing.
 +#pragma once
 +#ifndef NMV_HOST_TEST
@@ -22,7 +22,10 @@ index 0000000..c28dc86
 +    unsigned long long gpuFlushes = 0;
 +    bool failed = false, writing = false, quarantined = false;
 +    unsigned long long captured = 0;
-+    unsigned long long pages[3600] = {}; // 2560*1440*4 / 4096
++    unsigned long long pages[2][3600] = {};
++    unsigned slots=1, writeSlot=0;
++    bool transferring=false;
++    uint64_t overlaps=0, busy=0, ticks=0, vblLate=0, lastTick=0;
 +    uint64_t snapshotUs = 0, transferUs = 0, flushUs = 0;
 +    uint64_t dmaStart = 0, readyAt = 0, lastReady = 0, lastDone = 0;
 +    uint64_t dmaUs = 0, dmaFrames = 0, queueUs = 0;
@@ -72,10 +75,26 @@ index 0000000..c28dc86
 +        const uint64_t ready=s->readyAt;
 +        const uint64_t dmaTime=s->dmaUs, dmaCount=s->dmaFrames;
 +        const uint64_t lateInput=s->readyLate, lateDma=s->dmaLate;
-+        if (!seq) memcpy(s->backing->getBytesNoCopy(), s->screen->getBytesNoCopy(), s->bytes);
++        const uint64_t concurrent=s->overlaps, denied=s->busy;
++        const uint64_t vblCount=s->ticks, lateTicks=s->vblLate;
++        const unsigned offset=s->writeSlot*s->bytes;
++        if (!seq) memcpy(static_cast<char *>(s->backing->getBytesNoCopy())+offset, s->screen->getBytesNoCopy(), s->bytes);
 +        const uint64_t copied=us();
 +        // QEMU reads backing until TRANSFER completes. FLUSH uses the host resource.
-+        bool sent=s->device.transferToHost(1, s->width, s->height);
++        // Only this serialized worker advances writeSlot. Never reuse the
++        // device's half until its TRANSFER has completed.
++        const bool overlap=seq && s->slots==2;
++        if (overlap) {
++            s->captured=seq;
++            s->transferring=true;
++            s->writeSlot^=1;
++            IOLockUnlock(s->lock);
++        }
++        bool sent=s->device.transferToHost(1, s->width, s->height,offset);
++        if (overlap) {
++            IOLockLock(s->lock);
++            s->transferring=false;
++        }
 +        if (!sent) s->failed = true;
 +        else s->captured=seq;
 +        IOLockUnlock(s->lock);
@@ -108,6 +127,10 @@ index 0000000..c28dc86
 +        if (seq) ++s->gpuFlushes;
 +        if (s->transfers == 1 || firstFrame || (seq ? !(s->gpuFlushes % 60) : !(s->transfers % 60))) {
 +            s->owner->setProperty("NMVirtioSampleUs",done,64);
++            s->owner->setProperty("NMVirtioOverlaps",concurrent,64);
++            s->owner->setProperty("NMVirtioBusy",denied,64);
++            s->owner->setProperty("NMVirtioTicks",vblCount,64);
++            s->owner->setProperty("NMVirtioTickLate",lateTicks,64);
 +            s->owner->setProperty("NMVirtioDmaUs",dmaTime,64);
 +            s->owner->setProperty("NMVirtioDmaFrames",dmaCount,64);
 +            s->owner->setProperty("NMVirtioQueueUs",s->queueUs,64);
@@ -129,15 +152,19 @@ index 0000000..c28dc86
 +        owner = fb; width = w; height = h; bytes = w * h * 4;
 +        lock = IOLockAlloc();
 +        screen = alloc(bytes);
-+        backing = alloc(bytes);
++        backing = alloc(2*bytes);
++        if (backing) slots=2;
++        else backing=alloc(bytes);
 +        work = thread_call_allocate_with_options(flush, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
 +        if (!lock || !screen || !backing || !work) return false;
 +        const auto addr=backing->getPhysicalSegment(0,nullptr,kIOMemoryMapperNone);
-+        if (!addr || (addr&4095) || (bytes&4095) || bytes/4096>sizeof(pages)/sizeof(pages[0])) return false;
-+        for (unsigned i=0;i<bytes/4096;i++) pages[i]=addr+4096ull*i;
++        if (!addr || (addr&4095) || (bytes&4095) || bytes/4096>sizeof(pages[0])/sizeof(pages[0][0])) return false;
++        for (unsigned j=0;j<slots;j++)
++            for (unsigned i=0;i<bytes/4096;i++) pages[j][i]=addr+j*bytes+4096ull*i;
++        owner->setProperty("NMVirtioSlots",slots,32);
 +        return device.init(pci) && device.getNumScanouts() &&
 +            device.createResource2D(1, VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM, w, h) &&
-+            device.attachBacking(1, backing, bytes) && device.setScanout(0, 1, w, h);
++            device.attachBacking(1, backing, slots*bytes) && device.setScanout(0, 1, w, h);
 +    }
 +    // The producer borrows the prepared page list only for one synchronous CE job.
 +    bool acquire(unsigned w,unsigned h,unsigned pitch,const unsigned long long **out,unsigned *count) {
@@ -147,9 +174,10 @@ index 0000000..c28dc86
 +        if (ok) {
 +            writing=true;
 +            dmaStart=us();
-+            *out=pages;
++            if (transferring) ++overlaps;
++            *out=pages[writeSlot];
 +            *count=bytes/4096;
-+        }
++        } else ++busy;
 +        IOLockUnlock(lock);
 +        return ok;
 +    }
@@ -173,6 +201,10 @@ index 0000000..c28dc86
 +    void tick() {
 +        // Never block VBL behind TRANSFER. Producers signal every completed write.
 +        if (!lock || !IOLockTryLock(lock)) return;
++        const uint64_t now=us();
++        if (lastTick && now-lastTick>=25000) ++vblLate;
++        lastTick=now;
++        ++ticks;
 +        if (work && !failed && !writing && (!produced || produced!=captured))
 +            thread_call_enter(work);
 +        IOLockUnlock(lock);
@@ -207,6 +239,7 @@ index 0000000..c28dc86
 +        IOLockLock(lock);
 +        // The console aperture is writable by software, even after a GPU submit.
 +        auto *pending = backing ? static_cast<unsigned *>(backing->getBytesNoCopy()) : nullptr;
++        if (pending) pending+=writeSlot*(bytes/4);
 +        bool ok = !failed && !writing && work && backing && pending;
 +        if (ok && frame.pixels && frame.width==width && frame.height==height &&
 +            frame.pitch==width*4 && frame.format==NV_IOP_FMT_BGRA)
@@ -222,7 +255,7 @@ index 0000000..c28dc86
 +    }
 +};
 diff --git a/src/VirtioGPUDevice.cpp b/src/VirtioGPUDevice.cpp
-index 5e90b1f..c9be7e4 100644
+index 5e90b1f..d26218b 100644
 --- a/src/VirtioGPUDevice.cpp
 +++ b/src/VirtioGPUDevice.cpp
 @@ -4,6 +4,10 @@
@@ -348,10 +381,32 @@ index 5e90b1f..c9be7e4 100644
      req.entry.length    = (uint32_t)size;
  
      virtio_gpu_ctrl_hdr resp = {};
+@@ -289,10 +311,11 @@ bool VirtioGPUDevice::setScanout(uint32_t scanoutId, uint32_t resourceId,
+     return resp.type == VIRTIO_GPU_RESP_OK_NODATA;
+ }
+
+-bool VirtioGPUDevice::transferToHost(uint32_t resourceId, uint32_t width, uint32_t height)
++bool VirtioGPUDevice::transferToHost(uint32_t resourceId, uint32_t width, uint32_t height, uint64_t offset)
+ {
+     virtio_gpu_transfer_to_host_2d req = {};
+     req.hdr.type    = VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D;
++    req.offset      = offset;
+     req.resource_id = resourceId;
+     req.r.width     = width;
+     req.r.height    = height;
 diff --git a/src/VirtioGPUDevice.hpp b/src/VirtioGPUDevice.hpp
-index 3c74082..18e2bef 100644
+index 3c74082..85298bd 100644
 --- a/src/VirtioGPUDevice.hpp
 +++ b/src/VirtioGPUDevice.hpp
+@@ -53,7 +53,7 @@ public:
+     bool setScanout(uint32_t scanoutId, uint32_t resourceId,
+                     uint32_t width, uint32_t height);
+
+-    bool transferToHost(uint32_t resourceId, uint32_t width, uint32_t height);
++    bool transferToHost(uint32_t resourceId, uint32_t width, uint32_t height, uint64_t offset=0);
+     bool flushResource(uint32_t resourceId, uint32_t width, uint32_t height);
+     bool unrefResource(uint32_t resourceId);
+
 @@ -75,6 +75,7 @@ private:
      volatile uint8_t*               mIsrStatus{nullptr};
      volatile virtio_gpu_config*     mDeviceCfg{nullptr};

@@ -35,9 +35,11 @@ static void thread_call_enter(Call *c) { assert(!queued || queued==c); queued=c;
 static void thread_call_cancel(Call *c) { if (queued==c) queued=nullptr; }
 static void drain() { assert(queued); auto *c=queued; queued=nullptr; c->fn(c->arg,nullptr); }
 static bool thread_call_free(Call *c) { delete c; return true; }
+static bool single=false;
 struct IOBufferMemoryDescriptor {
     std::vector<unsigned> mem;
     static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(int,int,unsigned n,uint64_t) {
+        if (single && n>14745600) return nullptr;
         return new IOBufferMemoryDescriptor{std::vector<unsigned>(n/4)};
     }
     int prepare() { return 0; }
@@ -48,17 +50,20 @@ struct IOBufferMemoryDescriptor {
 };
 static unsigned transfers=0,flushes=0,last=0;
 static bool fail=false;
+static void (*insideTransfer)()=nullptr;
 struct VirtioGPUDevice {
     IOBufferMemoryDescriptor *buf=nullptr;
     void free() { buf=nullptr; }
     bool init(IOPCIDevice *) { return true; }
     int getNumScanouts() { return 1; }
     bool createResource2D(int i,int f,unsigned w,unsigned h) { return i==1 && f==2 && w==2560 && h==1440; }
-    bool attachBacking(int i, IOBufferMemoryDescriptor *b,unsigned n) { buf=b; return i==1 && n==14745600; }
+    bool attachBacking(int i, IOBufferMemoryDescriptor *b,unsigned n) { buf=b; return i==1 && n==(single?14745600:29491200) && n==b->mem.size()*4; }
     bool setScanout(int s,int i,unsigned w,unsigned h) { return !s && i==1 && buf && w==2560 && h==1440; }
-    bool transferToHost(int i,unsigned w,unsigned h) {
+    bool transferToHost(int i,unsigned w,unsigned h,unsigned offset) {
         assert(transfers==flushes && i==1 && w==2560 && h==1440);
-        ++transfers; last=buf->mem.back(); return !fail;
+        assert(offset==0 || (!single && offset==14745600));
+        if(insideTransfer) insideTransfer();
+        ++transfers; last=buf->mem.at(offset/4+w*h-1); return !fail;
     }
     bool flushResource(int i,unsigned w,unsigned h) { ++flushes; return i==1 && transfers==flushes && w==2560 && h==1440; }
 };
@@ -89,7 +94,7 @@ int main() {
     assert(output.present(f)); drain(); assert(last==0xff00ff00 && guards==1);
     const unsigned long long *pages=nullptr; unsigned count=0;
     assert(!output.acquire(w,h,0,&pages,&count));
-    assert(output.acquire(w,h,w*4,&pages,&count) && count==3600 && pages[3599]==3600*4096ull);
+    assert(output.acquire(w,h,w*4,&pages,&count) && count==3600 && pages[3599]==7200*4096ull);
     assert(!output.acquire(w,h,w*4,&pages,&count));
     output.tick(); assert(!queued && flushes==4 && !output.present(f));
     assert(output.completeDma(false,false) && !queued);
@@ -97,8 +102,23 @@ int main() {
     assert(output.completeDma(true,false) && queued);
     assert(!output.acquire(w,h,w*4,&pages,&count));
     drain(); assert(flushes==5);
+    static NMScanout *driver=&output;
+    static NMVFrame next=f;
+    assert(output.present(f));
+    src[2*((h-1)*p+w-1)]=0x00003c00;
+    insideTransfer=[](){assert(driver->present(next));};
+    drain(); assert(last==0xff00ff00 && queued);
+    insideTransfer=nullptr;
+    drain(); assert(last==0xffff0000 && !queued);
     fail=true; assert(output.present(f)); drain(); output.tick(); assert(!queued);
-    assert(!output.present(f) && transfers==6 && flushes==5);
+    assert(!output.present(f) && transfers==8 && flushes==7);
     output.stop(); assert(!output.present(f));
+    single=true; fail=false; transfers=flushes=0;
+    NMScanout fallback;
+    assert(fallback.start(&owner,&pci,w,h));
+    assert(fallback.present(f)); drain();
+    assert(fallback.acquire(w,h,w*4,&pages,&count) && pages[3599]==3600*4096ull);
+    assert(fallback.completeDma(true,false)); drain();
+    assert(flushes==2);
     puts("PASS: 1440p stride/guards, formats, routing, latest frame, idle, transfer failure and stop");
 }
