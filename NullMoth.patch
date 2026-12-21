@@ -421,7 +421,7 @@ index f1cb1d8..98a2858 100644
          IOAccelResource2 *src = nvAccelResHasContent(a2) ? a2
                                : nvAccelResHasContent(a1) ? a1 : nullptr;
 diff --git a/kexts/NVRM/accel/nvrm-accel.cpp b/kexts/NVRM/accel/nvrm-accel.cpp
-index 7e3ddbc..9c27d59 100644
+index 7e3ddbc..c00e445 100644
 --- a/kexts/NVRM/accel/nvrm-accel.cpp
 +++ b/kexts/NVRM/accel/nvrm-accel.cpp
 @@ -51,6 +51,7 @@ class NVAccel;
@@ -641,7 +641,7 @@ index 7e3ddbc..9c27d59 100644
 +               nvAccelHybridDma(this, fb, head, s)) {
 +        if (head == 4 && a->hasVirtioPanel()) {
 +            OSAddAtomic64(1,&gCntHyFrames);
-+            OSAddAtomic64((SInt64)s->getWidth()*s->getHeight(),&gCntHyWords);
++            OSAddAtomic64((SInt64)(s->getWidth()*s->getHeight()),&gCntHyWords);
 +        }
          // the copy engine wrote the frame into a buffer the panel driver owns, and the plane was flipped to it (nmhybrid=4)
          OSAddAtomic64(1, &gCntIopSrcSurf); OSAddAtomic64(1, &gCntIopOk); OSAddAtomic64(1, &gCntIopOkHead[head]);
@@ -746,12 +746,21 @@ index 7e3ddbc..9c27d59 100644
      NVHyDmaCtx *x = (NVHyDmaCtx *)c;
      nvSVZero(&x->q, sizeof x->q);
      x->q.version = NMH_ABI_VERSION; x->q.op = NMH_OP_ACQUIRE; x->q.flags = NMH_REQ_DEVICE_WRITES;
-+    x->q.width=x->s->getWidth(); x->q.height=x->s->getHeight();
-+    x->q.pitch=x->s->getBytesPerRow(); x->q.format=x->s->getPixelFormat();
++    x->q.width=(unsigned)x->s->getWidth(); x->q.height=(unsigned)x->s->getHeight();
++    x->q.pitch=(unsigned)x->s->getBytesPerRow(); x->q.format=x->s->getPixelFormat();
      IOReturn rr = x->fb->callPlatformFunction(x->sym, false, &x->q, nullptr, nullptr, nullptr);
      if (rr != kIOReturnSuccess || !x->q.pages || !x->q.npages || (unsigned long long)x->q.npages * 4096 < x->len) return -1;
      *idx = x->q.slot;
-@@ -2878,7 +2993,7 @@ static bool nvAccelHybridDma(NVDisplayPipe *pipe, IOService *fb, unsigned head,
+@@ -2865,6 +2980,8 @@ static void hyDmaQuarantine(void *c, int idx)
+ static bool nvAccelHybridDma(NVDisplayPipe *pipe, IOService *fb, unsigned head, IOSurface *s)
+ {
+     if (!pipe || !fb || !s || head >= kNvMaxFB || fb->metaCast("NVRMNVDAFramebuffer")) return false;
++    if (!s->getWidth() || !s->getHeight() || s->getWidth()>16384 || s->getHeight()>16384 ||
++        s->getBytesPerRow()>16384ull*8 || s->getBytesPerRow()<4*s->getWidth()) return false;
+     NVHyDmaCtx x; nvSVZero(&x, sizeof x);
+     x.pipe = pipe; x.fb = fb; x.s = s; x.id = s->getSurfaceID();
+     x.len = (unsigned long long)s->getBytesPerRow() * s->getHeight();
+@@ -2878,7 +2995,7 @@ static bool nvAccelHybridDma(NVDisplayPipe *pipe, IOService *fb, unsigned head,
      const bool done = rc == NMH_DMA_DONE;
      if (!done && rc != NMH_DMA_NOT_ELIGIBLE && gHyFailLogs < 8) { gHyFailLogs++; ALOG("hybrid: fallback to copy: copy-engine frame not shown (step result %d)", rc); }
      if (done) {
@@ -760,7 +769,7 @@ index 7e3ddbc..9c27d59 100644
          nmh_shadow_invalidate(&gHyShadow[head].sh);
          if (OSAddAtomic64(1, &gCntHyDma) == 0) ALOG("hybrid: first frame written by the copy engine into the panel's own buffer");
      }
-@@ -3185,7 +3300,7 @@ bool nvAccelResHasContent(IOAccelResource2 *res)
+@@ -3185,7 +3302,7 @@ bool nvAccelResHasContent(IOAccelResource2 *res)
      const unsigned w     = *(const volatile unsigned short *)(r + kNvResWidth);
      const unsigned h     = *(const volatile unsigned short *)(r + kNvResHeight);
      const unsigned pitch = *(const volatile unsigned int   *)(r + 0xb8);
@@ -769,7 +778,7 @@ index 7e3ddbc..9c27d59 100644
      const volatile unsigned int *px = (const volatile unsigned int *)vm->fKva;
      const unsigned ppr = pitch / 4;
      for (unsigned iy = 1; iy <= 4; iy++)
-@@ -3208,13 +3323,100 @@ void nvAccelSwapProbe(IOAccelResource2 *a1, IOAccelResource2 *a2)
+@@ -3208,13 +3325,100 @@ void nvAccelSwapProbe(IOAccelResource2 *a1, IOAccelResource2 *a2)
  static unsigned nvFlipWhy = 0;
  #define NVFLIPWHY(...) do { if (nvFlipWhy < 20) { nvFlipWhy++; ALOG(__VA_ARGS__); } } while (0)
  
