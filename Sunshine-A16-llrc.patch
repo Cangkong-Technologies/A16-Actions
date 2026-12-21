@@ -1,0 +1,25 @@
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -7,7 +7,9 @@
+ #include <array>
+ #include <atomic>
+ #include <bitset>
++#include <cstdlib>
+ #include <list>
++#include <string_view>
+ #include <thread>
+ #include <utility>
+
+@@ -2076,5 +2078,12 @@
+       // We forcefully reset the flags to avoid clash on reuse of AVCodecContext
+       ctx->flags = 0;
+       ctx->flags |= AV_CODEC_FLAG_CLOSED_GOP | AV_CODEC_FLAG_LOW_DELAY;
++#ifdef __APPLE__
++      // Keep real-time mode and the closed GOP. GA10x may reject VT's LLRC selector.
++      if (const char *opt = std::getenv("SUNSHINE_VT_SKIP_LLRC");
++          opt && std::string_view(opt) == "1"sv && encoder.name == "videotoolbox"sv) {
++        ctx->flags &= ~AV_CODEC_FLAG_LOW_DELAY;
++      }
++#endif
+
+       ctx->flags2 |= AV_CODEC_FLAG2_FAST;
