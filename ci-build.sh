@@ -22,7 +22,7 @@ cd "${dirs[0]}"
 for k in "${bundles[@]}"; do
   plutil -lint "$k/Contents/Info.plist"
   bin="$k/Contents/MacOS/$(basename "$k" .kext)"
-  xcrun lipo -verify_arch x86_64 "$bin"
+  xcrun lipo "$bin" -verify_arch x86_64
   file "$bin"
   shasum -a 256 "$bin" >> SHA256SUMS
 done
