@@ -1,6 +1,26 @@
 --- a/libavcodec/videotoolboxenc.c
 +++ b/libavcodec/videotoolboxenc.c
-@@ -1225,12 +1225,19 @@
+@@ -23,6 +23,9 @@
+ #include <CoreVideo/CoreVideo.h>
+ #include <dlfcn.h>
+ #include <pthread.h>
++#include <stdio.h>
++#include <time.h>
++#include <stdlib.h>
+ #include <TargetConditionals.h>
+ #include <VideoToolbox/VideoToolbox.h>
+ 
+@@ -262,6 +265,8 @@
+ 
+     int64_t frame_ct_out;
+     int64_t frame_ct_in;
++    int a16_rate;
++    unsigned long long a16_generation;
+ 
+     int64_t first_pts;
+     int64_t dts_delta;
+@@ -1224,14 +1229,21 @@
+             CFRelease(vtctx->supported_props);
              vtctx->supported_props = NULL;
          }
 -        status = VTCopySupportedPropertyDictionaryForEncoder(avctx->width,
@@ -28,3 +48,74 @@
 +        if (status != noErr || !vtctx->supported_props) {
              av_log(avctx, AV_LOG_ERROR,"Error retrieving the supported property dictionary err=%"PRId64"\n", (int64_t)status);
              return AVERROR_EXTERNAL;
+         }
+@@ -2455,11 +2467,58 @@
+     return 0;
+ }
+ 
+-static int create_encoder_dict_h264(const AVFrame *frame,
++/* Optional per-user feedback from the local relay. Never increase the negotiated rate.
++ * The file is atomically replaced by the agent: unix seconds, kbit/s, IDR generation. */
++static int a16_update_rate(AVCodecContext *avctx, VTEncContext *v)
++{
++    const char *path = getenv("A16_RATE_FILE");
++    int target, kbps = 0, fresh = 0, force = 0;
++    long long updated = 0;
++    unsigned long long generation = 0;
++    time_t now;
++    FILE *f;
++    if (!path || !*path || (v->frame_ct_in % 6) || !v->session ||
++        v->constant_bit_rate || avctx->bit_rate <= 0 || avctx->bit_rate > 500000000)
++        return 0;
++    target = (int)avctx->bit_rate;
++    now = time(NULL);
++    f = fopen(path, "r");
++    if (f) {
++        fresh = fscanf(f, "%lld %d %llu", &updated, &kbps, &generation) == 3 &&
++                updated <= now && updated >= now - 3 && kbps >= 1000 && kbps <= 150000;
++        fclose(f);
++    }
++    if (fresh) {
++        if (kbps * 1000 < target)
++            target = kbps * 1000;
++        if (generation && v->a16_generation != generation) {
++            v->a16_generation = generation;
++            force = 1;
++        }
++    } else if (!v->a16_rate) {
++        return 0;
++    }
++    if (v->a16_rate != target) {
++        CFNumberRef value = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &target);
++        if (value) {
++            OSStatus result = VTSessionSetProperty(v->session, kVTCompressionPropertyKey_AverageBitRate, value);
++            CFRelease(value);
++            if (!result) {
++                v->a16_rate = target;
++                av_log(avctx, AV_LOG_INFO, "A16 target bitrate %d bps (IDR=%d)\n", target, force);
++            } else if (v->frame_ct_in % 60 == 0) {
++                av_log(avctx, AV_LOG_WARNING, "A16 rate change rejected (%d)\n", (int)result);
++            }
++        }
++    }
++    return force;
++}
++
++static int create_encoder_dict_h264(const AVFrame *frame, int force,
+                                     CFDictionaryRef* dict_out)
+ {
+     CFDictionaryRef dict = NULL;
+-    if (frame->pict_type == AV_PICTURE_TYPE_I) {
++    if (force || frame->pict_type == AV_PICTURE_TYPE_I) {
+         const void *keys[] = { kVTEncodeFrameOptionKey_ForceKeyFrame };
+         const void *vals[] = { kCFBooleanTrue };
+ 
+@@ -2489,7 +2548,7 @@
+     if (status)
+         goto out;
+ 
+-    status = create_encoder_dict_h264(frame, &frame_dict);
++    status = create_encoder_dict_h264(frame, a16_update_rate(avctx, vtctx), &frame_dict);
+     if (status)
+         goto out;
+ 
