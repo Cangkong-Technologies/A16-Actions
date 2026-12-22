@@ -1,9 +1,9 @@
 diff --git a/src/NMScanout.hpp b/src/NMScanout.hpp
 new file mode 100644
-index 0000000..b30eeee
+index 0000000..0d29f56
 --- /dev/null
 +++ b/src/NMScanout.hpp
-@@ -0,0 +1,250 @@
+@@ -0,0 +1,265 @@
 +// Single worker owns the virtqueue. CPU and CE submissions share one backing.
 +#pragma once
 +#ifndef NMV_HOST_TEST
@@ -30,7 +30,15 @@ index 0000000..b30eeee
 +    uint64_t dmaStart = 0, readyAt = 0, lastReady = 0, lastDone = 0;
 +    uint64_t dmaUs = 0, dmaFrames = 0, queueUs = 0;
 +    uint64_t readyLate = 0, doneLate = 0, dmaLate = 0, workerLate = 0;
-+    void publish() {
++    // Serialized worker only. Two batches keep the prior second readable
++    // during a sample change. No addresses, pixels or wall clock values.
++    struct Timing {
++        uint64_t frame, sequence, slot, dma, ready, start, sent, done;
++    };
++    Timing timing[120] = {};
++    uint64_t readyDmaUs = 0;
++    void publish(uint64_t dma = 0) {
++        readyDmaUs=dma;
 +        readyAt=us();
 +        if (lastReady && readyAt-lastReady >= 25000) ++readyLate;
 +        lastReady=readyAt;
@@ -73,6 +81,8 @@ index 0000000..b30eeee
 +        if (seq && seq == s->shown) { IOLockUnlock(s->lock); return; }
 +        uint64_t t=us();
 +        const uint64_t ready=s->readyAt;
++        const uint64_t frameDma=s->readyDmaUs;
++        const unsigned slot=s->writeSlot;
 +        const uint64_t dmaTime=s->dmaUs, dmaCount=s->dmaFrames;
 +        const uint64_t lateInput=s->readyLate, lateDma=s->dmaLate;
 +        const uint64_t concurrent=s->overlaps, denied=s->busy;
@@ -124,7 +134,10 @@ index 0000000..b30eeee
 +        }
 +        s->shown = seq;
 +        ++s->transfers;
-+        if (seq) ++s->gpuFlushes;
++        if (seq) {
++            const auto number=++s->gpuFlushes;
++            s->timing[(number-1)%120]={number,seq,slot,frameDma,ready,t,sentAt,done};
++        }
 +        if (s->transfers == 1 || firstFrame || (seq ? !(s->gpuFlushes % 60) : !(s->transfers % 60))) {
 +            s->owner->setProperty("NMVirtioSampleUs",done,64);
 +            s->owner->setProperty("NMVirtioOverlaps",concurrent,64);
@@ -144,6 +157,8 @@ index 0000000..b30eeee
 +            s->owner->setProperty("NMVirtioFrameFlushes", s->gpuFlushes, 64);
 +            s->owner->setProperty("NMVirtioTransfers", s->transfers, 64);
 +            s->owner->setProperty("NMVirtioSequence", seq, 64);
++            if (seq) s->owner->setProperty("NMVirtioTimingV1",
++                static_cast<void *>(s->timing),static_cast<unsigned>(sizeof(s->timing)));
 +        }
 +    }
 +public:
@@ -193,7 +208,7 @@ index 0000000..b30eeee
 +            dmaUs+=elapsed;
 +            ++dmaFrames;
 +            if (elapsed>=16667) ++dmaLate;
-+            publish();
++            publish(elapsed);
 +        }
 +        IOLockUnlock(lock);
 +        return ok;

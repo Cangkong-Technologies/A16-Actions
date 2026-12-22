@@ -1,4 +1,7 @@
 // Host test for the real copy and worker code. Mock only IOKit and the device.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
 #include <cstdint>
 #include <cstring>
@@ -18,7 +21,14 @@ static void nvrm_guard_display_up(const char *) { ++guards; }
 #ifdef _WIN32
 static void bzero(void *p,size_t n) { memset(p,0,n); }
 #endif
-struct IOService { void setProperty(const char *, uint64_t, int=0) {} };
+struct IOService {
+    uint64_t trace[120][8]{};
+    void setProperty(const char *, uint64_t, int=0) {}
+    void setProperty(const char *name, void *data, unsigned size) {
+        assert(!strcmp(name,"NMVirtioTimingV1") && size==sizeof(trace));
+        memcpy(trace,data,size);
+    }
+};
 struct IOPCIDevice {};
 struct IOLock { bool held=false; };
 static IOLock *IOLockAlloc() { return new IOLock; }
@@ -131,5 +141,21 @@ int main() {
     assert(fallback.acquire(w,h,w*4,&pages,&count) && pages[3599]==3600*4096ull);
     assert(fallback.completeDma(true,false)); drain();
     assert(flushes==2);
+    fallback.stop();
+    transfers=flushes=0;
+    single=false;
+    NMScanout traced;
+    assert(traced.start(&owner,&pci,w,h));
+    for(unsigned i=0;i<180;i++) {
+        assert(traced.acquire(w,h,w*4,&pages,&count));
+        assert(traced.completeDma(true,false));
+        drain();
+    }
+    for(unsigned i=60;i<180;i++) {
+        auto *r=owner.trace[i%120];
+        assert(r[0]==i+1 && r[1]==i+1 && r[2]==i%2);
+        assert(r[4]<=r[5] && r[5]<=r[6] && r[6]<=r[7]);
+    }
+    traced.stop();
     puts("PASS: 1440p stride/guards, formats, routing, CPU and DMA overlap, single slot, idle, transfer failure and stop");
 }
