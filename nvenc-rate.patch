@@ -1,0 +1,38 @@
+diff --git a/vendor/nvenc/vt/nvencvt.c b/vendor/nvenc/vt/nvencvt.c
+index 6528d9c..68432d2 100644
+--- a/vendor/nvenc/vt/nvencvt.c
++++ b/vendor/nvenc/vt/nvencvt.c
+@@ -286,12 +286,32 @@ static bool copy_data(CFTypeRef v, uint8_t *dst, CFIndex n)
+     CFDataGetBytes(v, CFRangeMake(0, n), dst); return true;
+ }
+ 
++// Caller holds State.lock. The per-picture rate control uses enc.cfg, not
++// the VideoToolbox property cache. Keep the active RC mode unchanged.
++static void update_average_rate(State *s, int rate)
++{
++    s->bitrate = rate;
++    if (!s->opened || s->failed || s->cbr || rate <= 0) return;
++
++    EncConfig *c = &s->enc.cfg;
++    if (c->fps <= 0 || c->bitrate <= 0 || c->bitrate == rate) return;
++    if (c->rc_mode == 17) {
++        // VBR: preserve the peak and VBV specified by DataRateLimits.
++        c->bitrate = rate < c->max_bitrate ? rate : c->max_bitrate;
++    } else if (c->rc_mode == 18) {
++        int64_t vbv = s->realTime ? (int64_t)(rate / c->fps) * 2 : rate;
++        if (vbv <= 0 || vbv > INT32_MAX) return;
++        c->bitrate = c->max_bitrate = rate;
++        c->vbv_bits = (int)vbv;
++    }
++}
++
+ static OSStatus b_setProperty(CMBaseObjectRef o, CFStringRef key, CFTypeRef v)
+ {
+     State *s = state(o);
+     pthread_mutex_lock(&s->lock);
+     OSStatus st = noErr;
+-    if (CFEqual(key, kVTCompressionPropertyKey_AverageBitRate)) s->bitrate = num(v, 0);
++    if (CFEqual(key, kVTCompressionPropertyKey_AverageBitRate)) update_average_rate(s, num(v, 0));
+     else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameInterval)) s->maxKeyInterval = num(v, 0);
+     else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration)) { if (!s->maxKeyInterval && num(v, 0) > 0) s->maxKeyInterval = num(v, 0) * (s->fps ? s->fps : 60); }
+     else if (CFEqual(key, kVTCompressionPropertyKey_ExpectedFrameRate)) { s->fps = num(v, 0); s->fpsKnown = s->fps > 0; }

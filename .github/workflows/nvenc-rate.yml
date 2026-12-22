@@ -1,0 +1,59 @@
+name: A16 VideoToolbox runtime rate
+on:
+  workflow_dispatch:
+  push:
+    branches: [virtio-controller]
+    paths: [nvenc-rate.patch, .github/workflows/nvenc-rate.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: nullmoth/nvidia-macos-driver
+          ref: f2ca179bedcfb96eeff35aec2947648a434850c2
+          sparse-checkout: vendor/nvenc
+          path: driver
+          persist-credentials: false
+      - name: Apply rate change and fetch pinned headers
+        run: |
+          set -euo pipefail
+          git -C driver apply "$PWD/nvenc-rate.patch"
+          mkdir spi out
+          for f in CMBaseObjectSPI.h VTVideoDecoderSPI.h; do
+            curl -fsSL --retry 3 -o "spi/$f" "https://raw.githubusercontent.com/WebKit/WebKit/3bfbc200370710495ffa440abdd31b943c83ad7a/Source/ThirdParty/libwebrtc/Source/webrtc/webkit_sdk/WebKit/$f"
+          done
+          git clone -q --depth=1 --branch 610.57.04 --filter=blob:none --sparse https://github.com/NVIDIA/open-gpu-kernel-modules.git ogkm
+          git -C ogkm sparse-checkout set src/common/sdk/nvidia/inc src/nvidia/arch/nvalloc/unix/include
+          git init -q ogd
+          git -C ogd sparse-checkout set classes/video
+          git -C ogd fetch -q --depth=1 --filter=blob:none https://github.com/NVIDIA/open-gpu-doc.git 9fdf5c4062007929d9f4e6cbad9c9771fe61b880
+          git -C ogd checkout -q FETCH_HEAD
+      - name: Build, sign and verify the plug-in
+        run: |
+          set -euo pipefail
+          here=$PWD
+          cd driver/vendor/nvenc
+          xcrun clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -Wall -fvisibility=hidden -dynamiclib -DNVENC_VERSION='"v3.4.1-a16-rate"' \
+            -install_name @rpath/libnvencvt.dylib -o "$here/out/libnvencvt.dylib" vt/nvencvt.c vt/nvencvt_dec.c src/*.c -I src -I "$here/spi" \
+            -I "$here/ogkm/src/common/sdk/nvidia/inc" -I "$here/ogkm/src/nvidia/arch/nvalloc/unix/include" -I "$here/ogd/classes/video" \
+            -Werror=unguarded-availability-new -framework IOKit -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework Accelerate -framework IOSurface
+          cp LICENSE SOURCE "$here/out/"
+          cd "$here/out"
+          lib=libnvencvt.dylib
+          codesign --force --sign - "$lib"
+          codesign --verify --strict "$lib"
+          test "$(otool -D "$lib" | tail -1)" = @rpath/libnvencvt.dylib
+          test "$(nm -gU "$lib" | awk '{print $3}' | sort | paste -sd ' ' -)" = "_NVDecVT_CreateInstance _NVEncVT_CreateInstance _NVEncVT_Register _NVEncVT_RegisterDecoders"
+          shasum -a 256 "$lib" > SHA256SUMS
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: A16-nvenc-rate
+          path: out
+          retention-days: 3
