@@ -135,6 +135,12 @@ int main(int argc,char**argv){
  if(rate<1000000||rate>30000000)return 1;
  CHECK(VTSessionSetProperty(enc,K(kVTCompressionPropertyKey_ProfileLevel),ten?K(kVTProfileLevel_HEVC_Main10_AutoLevel):K(kVTProfileLevel_HEVC_Main_AutoLevel)));
  printf("properties realtime=%d reorder=%d rate=%d fps=%d\n",VTSessionSetProperty(enc,K(kVTCompressionPropertyKey_RealTime),K(kCFBooleanTrue)),VTSessionSetProperty(enc,K(kVTCompressionPropertyKey_AllowFrameReordering),K(kCFBooleanFalse)),VTSessionSetProperty(enc,K(kVTCompressionPropertyKey_AverageBitRate),CFNumberCreate(NULL,3,&rate)),VTSessionSetProperty(enc,K(kVTCompressionPropertyKey_ExpectedFrameRate),CFNumberCreate(NULL,3,&hz)));
+ if(getenv("LIMIT")){
+   F(P,CFArrayCreate,P,const P*,long,P);LOAD(CFArrayCreate);
+   int limit=atoi(getenv("LIMIT"))/8,seconds=1;
+   P limits[]={CFNumberCreate(NULL,3,&limit),CFNumberCreate(NULL,3,&seconds)};
+   CHECK(VTSessionSetProperty(enc,K(kVTCompressionPropertyKey_DataRateLimits),CFArrayCreate(NULL,limits,2,NULL)));
+ }
  if(getenv("A16_TEST_QUALITY")){
  double quality=atof(getenv("A16_TEST_QUALITY"));
  printf("quality %.2f rc=%d\n",quality,VTSessionSetProperty(enc,K(kVTCompressionPropertyKey_Quality),CFNumberCreate(NULL,6,&quality)));
