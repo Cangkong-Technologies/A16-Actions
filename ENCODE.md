@@ -24,7 +24,13 @@ AUTO_VT=1 A16_PATTERN=1 ./a16-vt h264 3600 60 - nv12
 
 ## Sunshine 兼容性实验
 
-实测进展如下，未获得桌面录制权限，未进行 Moonlight 配对。各构建通过本地回环配置短时启动，测试完成后退出。
+本地录屏自检已经通过。[构建 50952132048](https://github.com/Cangkong-Technologies/A16-Actions/actions/runs/50952132048) 在启用 SUNSHINE_VT_SKIP_LLRC=1 时，先枚举 Metal 设备，再向已创建的 VideoToolbox 会话查询支持的属性。FFmpeg-A16.patch 对应 FFmpeg bf1b838f2ab88b4f8fd83443325c782ea0e0f7fa。工作流从固定子模块重新编译 videotoolboxenc.o，替换 Sunshine 预编译依赖中的同名模块并检查文件一致性。未启用该选项时保留原来的查询方式。
+
+实验副本在虚拟机中单独签名并经系统设置授予录屏权限。2560×1440 桌面，encoder = videotoolbox，vt_software = disabled。录屏授权更新后第一次运行在 dummy_img 等待捕获帧，结束进程后重新启动。随后两次探测都找到 h264_videotoolbox 和 hevc_videotoolbox，属性查询均返回 0。进程加载了 libnvenc_h264_ga10x.dylib 和 libnvenc_hevc_ga10x.dylib。第二次约 10.5 秒完成探测。AV1 探测和局域网 DNS 服务注册失败。仅监听回环地址，未进行 Moonlight 配对。没有测量网络传输或客户端帧率。
+
+### 早期版本与故障复现
+
+以下为获得桌面录制权限及修改 FFmpeg 之前的结果。
 
 - [仅移除 LOW_DELAY](https://github.com/Cangkong-Technologies/A16-Actions/actions/runs/50882056550) 后，关闭实验开关时创建 H.264 会话返回 -12902。打开后变成 -12908，并且进程未打印 NVRM 初始化记录。
 - [增加 Metal 初始化](https://github.com/Cangkong-Technologies/A16-Actions/actions/runs/50885127172) 后，日志确认枚举成功。H.264 不再报创建会话失败，随后 FFmpeg 在获取支持的属性字典时返回 -12908，Sunshine 编码器探测未通过。没有启用远程控制。
