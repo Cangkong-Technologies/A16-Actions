@@ -1,21 +1,58 @@
+diff --git a/vendor/nvenc/src/enc.c b/vendor/nvenc/src/enc.c
+index 377f7e4..d1c2adc 100644
+--- a/vendor/nvenc/src/enc.c
++++ b/vendor/nvenc/src/enc.c
+@@ -506,7 +506,15 @@ static void setup_hevc(Enc *e, RmMem *setup, RmMem *bs, bool idr, int nRefs, boo
+         // VBR: R = the maximum rate per frame (as NVIDIA's driver sets AV1's, T12.03); with R = the average, a 15 / 30 Mbit/s
+         // VBR came out at 18 Mbit/s on crowd_run, with the maximum 15.4 (T7.05)
+         if (e->cfg.rc_mode == 1 || e->cfg.rc_mode == 17) r->R = (int)((double)e->cfg.max_bitrate / e->cfg.fps / pixels * 256);
+-        r->Bmin = 0; r->i_size_ratio_x = 1; r->i_size_ratio_y = 1;   // single_frame_vbv stays 0 (T3.08)
++        r->Bmin = 0; r->i_size_ratio_x = 1; r->i_size_ratio_y = 1;
++        if (e->cfg.single_vbv && e->cfg.vbv_bits == e->cfg.bitrate / e->cfg.fps)
++            r->single_frame_vbv = 1;
++        if (e->cfg.peak_qp > 0 && e->cfg.peak_qp <= 51) {
++            for (int k = 0; k < 3; ++k) {
++                r->minQP[k] = (unsigned char)e->cfg.peak_qp;
++                if ((int)r->QP[k] < e->cfg.peak_qp) r->QP[k] = r->minQP[k];
++            }
++        }
+         // NVIDIA's CBR fields (docs/traces/quality-linux vcbr, T7.08): HRD type 34, P / B / I weights, Np = the GOP's anchors,
+         // a minimum buffer level; with 2 B pictures +0.5-1.1 VMAF on crowd_run / park_joy at 6 Mbit/s, P only the same
+         if ((e->cfg.rc_mode & 3) == 2) {   // CBR only (with Ravg 0 VBR ran at its maximum rate: T7.09)
+diff --git a/vendor/nvenc/src/enc.h b/vendor/nvenc/src/enc.h
+index f11d0a9..76e4321 100644
+--- a/vendor/nvenc/src/enc.h
++++ b/vendor/nvenc/src/enc.h
+@@ -24,6 +24,8 @@ typedef struct {
+     int rc_mode;                    // SET_CONTROL_PARAMS RCMODE: 0 const QP, 1 VBR, 2 CBR, 17/18 MB-row VBR/CBR
+     int bitrate, max_bitrate;       // bits/s (rate control modes)
+     int vbv_bits;                   // CPB size in bits (0 = one second)
++    int peak_qp;                    // optional HEVC QP floor for this submission
++    bool single_vbv;                // explicit HEVC one-frame CPB experiment
+     int fps;                        // frame rate for rate control (default 60)
+     int slices;                     // slices per picture, whole MB rows (1..ENC_MAX_SLICES)
+     bool spin;                      // wait for the engine by spinning only (default: spin 50 us, then sleep on the NVENC event)
 diff --git a/vendor/nvenc/vt/nvencvt.c b/vendor/nvenc/vt/nvencvt.c
-index 6528d9c..de1bf54 100644
+index 6528d9c..be38309 100644
 --- a/vendor/nvenc/vt/nvencvt.c
 +++ b/vendor/nvenc/vt/nvencvt.c
-@@ -107,6 +107,12 @@ typedef struct {
+@@ -107,6 +107,15 @@ typedef struct {
      bool lowLatency;                // EnableLowLatencyRateControl (encoder specification): P pictures only, no look-ahead
      bool reorder;                   // AllowFrameReordering (true unless the client turns it off)
      unsigned frames;
 +    uint8_t sceneLuma[32 * 18];
 +    unsigned sceneQuiet, sceneHold, sceneCooldown;
 +    bool sceneValid;
++    unsigned peakHold;
++    int peakFloor;
++    bool peakTrace;
 +    bool refreshPending;
 +    double refreshAfter;
 +    unsigned deferred, merged, flushed;
      // B pictures (T7.03; AllowFrameReordering true and RealTime not true, H.264 Main/High 4:2:0 and HEVC): up to bf
      // input frames wait (retained) for the anchor after them; the anchor is encoded first, then they are as B pictures
      int bf;                         // B pictures between anchors, 0 = off
-@@ -154,6 +160,10 @@ static void stats_print(State *s)
+@@ -154,6 +163,10 @@ static void stats_print(State *s)
              "entry->emit %.3f ms (max %.3f), %.1f KB/frame, %u IDR, %u failed, rate %d bit/s rt %d\n", ts, getprogname(), getpid(),
              s->width, s->height, pf, s->engine, n / sec, s->sCall / n, s->sCallMax, s->sTile / n, s->sEng / n, s->sEngMax,
              s->sTotal / n, s->sTotalMax, s->sBytes / n / 1024, s->sIdr, s->sFail, s->bitrate, s->realTime);
@@ -26,7 +63,7 @@ index 6528d9c..de1bf54 100644
      fflush(s->statsFile);
      s->statsT0 = t; s->sN = s->sIdr = s->sFail = 0; s->sCall = s->sCallMax = s->sTile = s->sEng = s->sEngMax = s->sTotal = s->sTotalMax = s->sBytes = 0;
  }
-@@ -286,12 +296,38 @@ static bool copy_data(CFTypeRef v, uint8_t *dst, CFIndex n)
+@@ -286,12 +299,38 @@ static bool copy_data(CFTypeRef v, uint8_t *dst, CFIndex n)
      CFDataGetBytes(v, CFRangeMake(0, n), dst); return true;
  }
  
@@ -66,7 +103,7 @@ index 6528d9c..de1bf54 100644
      else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameInterval)) s->maxKeyInterval = num(v, 0);
      else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration)) { if (!s->maxKeyInterval && num(v, 0) > 0) s->maxKeyInterval = num(v, 0) * (s->fps ? s->fps : 60); }
      else if (CFEqual(key, kVTCompressionPropertyKey_ExpectedFrameRate)) { s->fps = num(v, 0); s->fpsKnown = s->fps > 0; }
-@@ -516,7 +552,7 @@ static OSStatus open_encoder(State *s)
+@@ -516,9 +555,18 @@ static OSStatus open_encoder(State *s)
      if (s->av1) { c.qp_i = qp * 4 - 12; c.qp_p = c.qp_i + 20; }   // AV1 quantizer indices (0..255): 23 -> 80 / 100, the driver's pair
      if (s->bitrate > 0) {
          c.rc_mode = 18; c.bitrate = s->bitrate; c.max_bitrate = s->bitrate;
@@ -74,8 +111,28 @@ index 6528d9c..de1bf54 100644
 +        c.vbv_bits = s->realTime ? s->bitrate / c.fps * realtime_vbv_frames(s) : s->bitrate;
          if (!s->cbr && s->maxRate > s->bitrate) { c.rc_mode = 17; c.max_bitrate = s->maxRate; c.vbv_bits = s->maxVbv; }   // DataRateLimits: VBR
          c.two_pass = getenv("NVENCVT_TWOPASS") != NULL;   // two passes per frame (T7.09; enc.c), H.264 / HEVC
++        if (s->hevc && s->realTime && !s->bf && c.rc_mode == 18 && c.fps == 60) {
++            const char *one = getenv("NVENCVT_A16_SINGLE");
++            c.single_vbv = one && !strcmp(one,"1") && realtime_vbv_frames(s) == 1;
++            const char *floor = getenv("NVENCVT_A16_PEAK_QP");
++            long q = floor ? strtol(floor, NULL, 10) : 0;
++            s->peakFloor = q >= 20 && q <= 51 ? (int)q : 0;
++            s->peakTrace = getenv("NVENCVT_A16_TRACE") != NULL;
++            LOG("A16 HEVC single=%d peakFloor=%d", c.single_vbv, s->peakFloor);
++        }
      }
-@@ -697,7 +733,22 @@ static void submit(State *s, VTEncoderFrameRef frame, CVPixelBufferRef img, CMTi
+     // colour description (H.273) and HDR metadata; RGB input is converted with BT.709's matrix by us, so that is signalled
+     for (int k = 0; k < 3; k++) c.colour[k] = s->colour[k];
+@@ -649,6 +697,8 @@ static void *completion(void *arg)
+             emit(s, s->hid.frame, s->hid.pts, s->hid.dur, kCMTimeInvalid, false, &sf, noErr); s->hid.valid = false;
+         }
+         pthread_mutex_lock(&s->lock);
++        if (s->peakTrace && s->statsFile && !rc)
++            fprintf(s->statsFile, "picture %u %zu %d %u %.3f\n", t, fr.size, fr.idr, fr.avg_qp, fr.ms);
+         stats_frame(s, tCall, tTile, fr.ms, now_ms() - tEntry, rc ? 0 : fr.size, fr.idr, rc != 0);
+         s->qh++;
+         pthread_cond_broadcast(&s->cv);
+@@ -697,7 +747,28 @@ static void submit(State *s, VTEncoderFrameRef frame, CVPixelBufferRef img, CMTi
      // on every sample ("DTS is invalid"), also when this encoder gives them none (HEVC on the GTX 1650, H.264 Baseline)
      s->q[i].dts = s->av1 ? kCMTimeInvalid : disp < 0 ? pts : s->coded == 0 ? CMTimeSubtract(pts, d) : s->ptsRing[(s->coded - 1) % 64];
      s->q[i].tEntry = tEntry; s->q[i].tTile = now_ms() - tTile0;
@@ -93,12 +150,18 @@ index 6528d9c..de1bf54 100644
 +            LOG("A16 recovery budget: %d -> 12000000 for one picture", oldRate);
 +        }
 +    }
++    if (s->peakFloor && disp < 0 && (s->peakHold || idr || !s->frames)) {
++        cfg->peak_qp = s->peakFloor;
++        if (s->peakHold && !idr) cfg->peak_qp -= (3 - (int)s->peakHold) * 3;
++        if (s->peakHold) --s->peakHold;
++    }
      s->q[i].ok = (disp < 0 ? enc_submit(&s->enc, idr, &s->q[i].ticket) : enc_submit_ex(&s->enc, idr, b, disp, &s->q[i].ticket)) == 0;
++    cfg->peak_qp = 0;
 +    cfg->bitrate = oldRate; cfg->max_bitrate = oldMax; cfg->vbv_bits = oldVBV;
      s->q[i].tCall = now_ms() - tEntry;
      s->qt++; s->coded++;
      pthread_cond_broadcast(&s->cv);
-@@ -750,7 +801,7 @@ static OSStatus e_encodeFrame(VTVideoEncoderRef e, VTEncoderFrameRef frame, CVIm
+@@ -750,7 +821,7 @@ static OSStatus e_encodeFrame(VTVideoEncoderRef e, VTEncoderFrameRef frame, CVIm
              const int f = (int)(1 / dt + 0.5);
              if (f != s->enc.cfg.fps) {
                  LOG("frame rate %d from the time stamps (was %d)", f, s->enc.cfg.fps);
@@ -107,7 +170,7 @@ index 6528d9c..de1bf54 100644
                  s->enc.cfg.fps = s->fps = f;
              }
          }
-@@ -840,9 +891,65 @@ static OSStatus e_encodeFrame(VTVideoEncoderRef e, VTEncoderFrameRef frame, CVIm
+@@ -840,9 +911,68 @@ static OSStatus e_encodeFrame(VTVideoEncoderRef e, VTEncoderFrameRef frame, CVIm
          }
          if (--s->dumpYuvLeft == 0) { fclose(s->dumpYuv); s->dumpYuv = NULL; }
      }
@@ -115,7 +178,8 @@ index 6528d9c..de1bf54 100644
 +    // Keep a sparse luma reference for up to six transition frames, including fades.
 +    bool sceneCut = false;
 +    const char *sceneOpt = getenv("NVENCVT_A16_SCENE");
-+    if (sceneOpt && !strcmp(sceneOpt, "1") && s->hevc && s->realTime && !s->bf &&
++    const bool refreshScene = sceneOpt && !strcmp(sceneOpt, "1");
++    if ((refreshScene || s->peakFloor) && s->hevc && s->realTime && !s->bf &&
 +        !s->c444 && !bgra && !l10r && s->enc.cfg.rc_mode == 18 && s->enc.cfg.fps == 60) {
 +        const uint8_t *base = CVPixelBufferGetBaseAddressOfPlane(img, 0);
 +        size_t stride = CVPixelBufferGetBytesPerRowOfPlane(img, 0);
@@ -132,6 +196,8 @@ index 6528d9c..de1bf54 100644
 +                    delta += d;
 +                }
 +            }
++            if (s->peakFloor && s->sceneValid && changed >= 96 && delta >= 576*6)
++                s->peakHold = 3;
 +            if (s->sceneCooldown) --s->sceneCooldown;
 +            if (s->sceneValid && changed <= 12 && delta < 576*2) {
 +                if (s->sceneQuiet < 18) ++s->sceneQuiet;
@@ -147,7 +213,7 @@ index 6528d9c..de1bf54 100644
      CVPixelBufferUnlockBaseAddress(img, kCVPixelBufferLock_ReadOnly);
      bool forceIdr = false;
      if (props) { CFTypeRef k = CFDictionaryGetValue(props, kVTEncodeFrameOptionKey_ForceKeyFrame); forceIdr = k && CFGetTypeID(k) == CFBooleanGetTypeID() && CFBooleanGetValue(k); }
-+    if (sceneCut && !forceIdr) {
++    if (refreshScene && sceneCut && !forceIdr) {
 +        LOG("A16 scene refresh frame %u", s->frames);
 +        forceIdr = true;
 +    }

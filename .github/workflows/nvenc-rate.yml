@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [virtio-controller]
-    paths: [nvenc-rate.patch, .github/workflows/nvenc-rate.yml]
+    paths: [nvenc-rate.patch, peak-test.c, .github/workflows/nvenc-rate.yml]
 permissions:
   contents: read
 jobs:
@@ -39,6 +39,8 @@ jobs:
         run: |
           set -euo pipefail
           here=$PWD
+          xcrun clang -arch x86_64 -mmacosx-version-min=15.0 -O2 peak-test.c -o out/peak-test
+          codesign --force --sign - out/peak-test
           cd driver/vendor/nvenc
           xcrun clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -Wall -fvisibility=hidden -dynamiclib -DNVENC_VERSION='"v3.4.1-a16-rate"' \
             -install_name @rpath/libnvencvt.dylib -o "$here/out/libnvencvt.dylib" vt/nvencvt.c vt/nvencvt_dec.c src/*.c -I src -I "$here/spi" \
@@ -51,7 +53,7 @@ jobs:
           codesign --verify --strict "$lib"
           test "$(otool -D "$lib" | tail -1)" = @rpath/libnvencvt.dylib
           test "$(nm -gU "$lib" | awk '{print $3}' | sort | paste -sd ' ' -)" = "_NVDecVT_CreateInstance _NVEncVT_CreateInstance _NVEncVT_Register _NVEncVT_RegisterDecoders"
-          shasum -a 256 "$lib" > SHA256SUMS
+          shasum -a 256 "$lib" peak-test > SHA256SUMS
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: A16-nvenc-rate
