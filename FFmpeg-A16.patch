@@ -1,0 +1,30 @@
+--- a/libavcodec/videotoolboxenc.c
++++ b/libavcodec/videotoolboxenc.c
+@@ -1225,12 +1225,19 @@
+             vtctx->supported_props = NULL;
+         }
+-        status = VTCopySupportedPropertyDictionaryForEncoder(avctx->width,
+-                                                             avctx->height,
+-                                                             codec_type,
+-                                                             enc_info,
+-                                                             NULL,
+-                                                             &vtctx->supported_props);
+-
+-        if (status != noErr) {
++        const char *a16 = getenv("SUNSHINE_VT_SKIP_LLRC");
++        if (a16 && !strcmp(a16, "1")) {
++            status = VTSessionCopySupportedPropertyDictionary(vtctx->session,
++                                                               &vtctx->supported_props);
++            av_log(avctx, AV_LOG_INFO, "A16 VideoToolbox session properties: %d\n", status);
++        } else {
++            status = VTCopySupportedPropertyDictionaryForEncoder(avctx->width,
++                                                                 avctx->height,
++                                                                 codec_type,
++                                                                 enc_info,
++                                                                 NULL,
++                                                                 &vtctx->supported_props);
++        }
++
++        if (status != noErr || !vtctx->supported_props) {
+             av_log(avctx, AV_LOG_ERROR,"Error retrieving the supported property dictionary err=%"PRId64"\n", (int64_t)status);
+             return AVERROR_EXTERNAL;

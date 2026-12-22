@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [virtio-controller]
-    paths: [Sunshine-A16-llrc.patch, .github/workflows/sunshine-intel.yml]
+    paths: [Sunshine-A16-llrc.patch, FFmpeg-A16.patch, .github/workflows/sunshine-intel.yml]
 permissions:
   contents: read
 jobs:
@@ -46,6 +46,23 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release -DSUNSHINE_ENABLE_TRAY=OFF \
             -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" -DOpus_ROOT_DIR="$(brew --prefix opus)" \
             -DSUNSHINE_PUBLISHER_NAME="A16 local experiment" -DAPPLE_CODESIGN_IDENTITY=""
+      - name: Compile matching FFmpeg VideoToolbox encoder
+        working-directory: Sunshine
+        run: |
+          set -euo pipefail
+          archive="$PWD/build/_deps/ffmpeg/lib/libavcodec.a"
+          test -s "$archive"
+          cd third-party/build-deps/third-party/FFmpeg/FFmpeg
+          test "$(git rev-parse HEAD)" = bf1b838f2ab88b4f8fd83443325c782ea0e0f7fa
+          git apply "$GITHUB_WORKSPACE/FFmpeg-A16.patch"
+          ./configure --disable-all --disable-autodetect --disable-iconv --disable-x86asm \
+            --enable-gpl --enable-static --enable-avcodec --enable-avutil --enable-bsfs \
+            --enable-swscale --enable-encoder=h264_videotoolbox,hevc_videotoolbox --enable-videotoolbox
+          make -j 3 libavcodec/videotoolboxenc.o
+          ar -t "$archive" | grep -x videotoolboxenc.o
+          ar -rs "$archive" libavcodec/videotoolboxenc.o
+          test "$(ar -t "$archive" | grep -cx videotoolboxenc.o)" = 1
+          ar -p "$archive" videotoolboxenc.o | cmp - libavcodec/videotoolboxenc.o
       - name: Build Intel application
         working-directory: Sunshine
         run: |
@@ -63,6 +80,7 @@ jobs:
           path: |
             Sunshine/Sunshine-A16.tar.gz
             Sunshine-A16-llrc.patch
+            FFmpeg-A16.patch
             Sunshine/LICENSE*
             .github/workflows/sunshine-intel.yml
           retention-days: 3
