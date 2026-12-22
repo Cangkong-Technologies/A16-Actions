@@ -33,10 +33,10 @@ index f11d0a9..76e4321 100644
      int slices;                     // slices per picture, whole MB rows (1..ENC_MAX_SLICES)
      bool spin;                      // wait for the engine by spinning only (default: spin 50 us, then sleep on the NVENC event)
 diff --git a/vendor/nvenc/vt/nvencvt.c b/vendor/nvenc/vt/nvencvt.c
-index 6528d9c..18e5a7a 100644
+index 6528d9c..e6de898 100644
 --- a/vendor/nvenc/vt/nvencvt.c
 +++ b/vendor/nvenc/vt/nvencvt.c
-@@ -107,6 +107,16 @@ typedef struct {
+@@ -107,6 +107,17 @@ typedef struct {
      bool lowLatency;                // EnableLowLatencyRateControl (encoder specification): P pictures only, no look-ahead
      bool reorder;                   // AllowFrameReordering (true unless the client turns it off)
      unsigned frames;
@@ -45,7 +45,8 @@ index 6528d9c..18e5a7a 100644
 +    bool sceneValid;
 +    unsigned peakHold, peakQuiet;
 +    int peakFloor;
-+    bool peakTrace, peakCBR;
++    bool peakTrace, peakCBR, peakAdaptive;
++    int peakBytes, peakQP, overshoot;
 +    size_t maxI, maxP;
 +    bool refreshPending;
 +    double refreshAfter;
@@ -53,7 +54,7 @@ index 6528d9c..18e5a7a 100644
      // B pictures (T7.03; AllowFrameReordering true and RealTime not true, H.264 Main/High 4:2:0 and HEVC): up to bf
      // input frames wait (retained) for the anchor after them; the anchor is encoded first, then they are as B pictures
      int bf;                         // B pictures between anchors, 0 = off
-@@ -136,6 +146,8 @@ static void stats_print(State *s);
+@@ -136,6 +147,8 @@ static void stats_print(State *s);
  static void stats_frame(State *s, double call, double tile, double eng, double total, size_t bytes, bool idr, bool fail)
  {
      if (!s->statsFile) return;
@@ -62,15 +63,15 @@ index 6528d9c..18e5a7a 100644
      s->sN++; s->sIdr += idr; s->sFail += fail; s->sBytes += bytes;
      s->sCall += call; if (call > s->sCallMax) s->sCallMax = call;
      s->sTile += tile; s->sEng += eng; if (eng > s->sEngMax) s->sEngMax = eng;
-@@ -154,6 +166,17 @@ static void stats_print(State *s)
+@@ -154,6 +167,17 @@ static void stats_print(State *s)
              "entry->emit %.3f ms (max %.3f), %.1f KB/frame, %u IDR, %u failed, rate %d bit/s rt %d\n", ts, getprogname(), getpid(),
              s->width, s->height, pf, s->engine, n / sec, s->sCall / n, s->sCallMax, s->sTile / n, s->sEng / n, s->sEngMax,
              s->sTotal / n, s->sTotalMax, s->sBytes / n / 1024, s->sIdr, s->sFail, s->bitrate, s->realTime);
 +    if (s->peakFloor || s->peakTrace) {
 +        EncConfig *c = &s->enc.cfg;
-+        fprintf(s->statsFile, "%s peak I=%zu P=%zu floor=%d rc=%d fps=%d target=%d max=%d vbv=%d limit=%d\n",
++        fprintf(s->statsFile, "%s peak I=%zu P=%zu floor=%d rc=%d fps=%d target=%d max=%d vbv=%d limit=%d budget=%d guard=%d\n",
 +                ts, s->maxI, s->maxP, s->peakFloor, c->rc_mode, c->fps,
-+                c->bitrate, c->max_bitrate, c->vbv_bits, s->maxRate);
++                c->bitrate, c->max_bitrate, c->vbv_bits, s->maxRate, s->peakBytes, s->peakQP);
 +        s->maxI = s->maxP = 0;
 +    }
 +    if (s->deferred || s->merged || s->flushed) {
@@ -80,7 +81,7 @@ index 6528d9c..18e5a7a 100644
      fflush(s->statsFile);
      s->statsT0 = t; s->sN = s->sIdr = s->sFail = 0; s->sCall = s->sCallMax = s->sTile = s->sEng = s->sEngMax = s->sTotal = s->sTotalMax = s->sBytes = 0;
  }
-@@ -286,12 +309,39 @@ static bool copy_data(CFTypeRef v, uint8_t *dst, CFIndex n)
+@@ -286,12 +310,39 @@ static bool copy_data(CFTypeRef v, uint8_t *dst, CFIndex n)
      CFDataGetBytes(v, CFRangeMake(0, n), dst); return true;
  }
  
@@ -121,7 +122,7 @@ index 6528d9c..18e5a7a 100644
      else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameInterval)) s->maxKeyInterval = num(v, 0);
      else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration)) { if (!s->maxKeyInterval && num(v, 0) > 0) s->maxKeyInterval = num(v, 0) * (s->fps ? s->fps : 60); }
      else if (CFEqual(key, kVTCompressionPropertyKey_ExpectedFrameRate)) { s->fps = num(v, 0); s->fpsKnown = s->fps > 0; }
-@@ -516,9 +566,27 @@ static OSStatus open_encoder(State *s)
+@@ -516,9 +567,30 @@ static OSStatus open_encoder(State *s)
      if (s->av1) { c.qp_i = qp * 4 - 12; c.qp_p = c.qp_i + 20; }   // AV1 quantizer indices (0..255): 23 -> 80 / 100, the driver's pair
      if (s->bitrate > 0) {
          c.rc_mode = 18; c.bitrate = s->bitrate; c.max_bitrate = s->bitrate;
@@ -144,22 +145,27 @@ index 6528d9c..18e5a7a 100644
 +            const char *floor = getenv("NVENCVT_A16_PEAK_QP");
 +            long q = floor ? strtol(floor, NULL, 10) : 0;
 +            s->peakFloor = q >= 20 && q <= 51 ? (int)q : 0;
++            const char *adaptive = getenv("NVENCVT_A16_ADAPTIVE");
++            s->peakAdaptive = s->peakCBR && s->peakFloor && adaptive && !strcmp(adaptive, "1");
++            s->peakQP = s->peakFloor;
 +            s->peakTrace = getenv("NVENCVT_A16_TRACE") != NULL;
 +            LOG("A16 HEVC single=%d peakFloor=%d", c.single_vbv, s->peakFloor);
 +        }
      }
      // colour description (H.273) and HDR metadata; RGB input is converted with BT.709's matrix by us, so that is signalled
      for (int k = 0; k < 3; k++) c.colour[k] = s->colour[k];
-@@ -649,6 +717,8 @@ static void *completion(void *arg)
+@@ -649,6 +721,10 @@ static void *completion(void *arg)
              emit(s, s->hid.frame, s->hid.pts, s->hid.dur, kCMTimeInvalid, false, &sf, noErr); s->hid.valid = false;
          }
          pthread_mutex_lock(&s->lock);
 +        if (s->peakTrace && s->statsFile && !rc)
 +            fprintf(s->statsFile, "picture %u %zu %d %u %.3f\n", t, fr.size, fr.idr, fr.avg_qp, fr.ms);
++        if (s->peakBytes && !rc && fr.size > (size_t)s->peakBytes)
++            s->overshoot = fr.size > (size_t)s->peakBytes * 2 ? 2 : 1;
          stats_frame(s, tCall, tTile, fr.ms, now_ms() - tEntry, rc ? 0 : fr.size, fr.idr, rc != 0);
          s->qh++;
          pthread_cond_broadcast(&s->cv);
-@@ -697,7 +767,28 @@ static void submit(State *s, VTEncoderFrameRef frame, CVPixelBufferRef img, CMTi
+@@ -697,7 +773,55 @@ static void submit(State *s, VTEncoderFrameRef frame, CVPixelBufferRef img, CMTi
      // on every sample ("DTS is invalid"), also when this encoder gives them none (HEVC on the GTX 1650, H.264 Baseline)
      s->q[i].dts = s->av1 ? kCMTimeInvalid : disp < 0 ? pts : s->coded == 0 ? CMTimeSubtract(pts, d) : s->ptsRing[(s->coded - 1) % 64];
      s->q[i].tEntry = tEntry; s->q[i].tTile = now_ms() - tTile0;
@@ -177,10 +183,37 @@ index 6528d9c..18e5a7a 100644
 +            LOG("A16 recovery budget: %d -> 12000000 for one picture", oldRate);
 +        }
 +    }
-+    if (s->peakFloor && disp < 0 && (s->peakHold || idr || !s->frames)) {
-+        cfg->peak_qp = s->peakFloor;
++    // The relay atomically replaces its local feedback file. The optional fourth
++    // field is a soft access-unit budget, never a reason to truncate a picture.
++    if (s->peakAdaptive && s->coded % 6 == 0) {
++        const char *path = getenv("A16_RATE_FILE");
++        FILE *f = path && *path ? fopen(path, "r") : NULL;
++        long long stamp;
++        unsigned long long generation;
++        int kbps, bytes;
++        time_t now = time(NULL);
++        s->peakBytes = 0;
++        s->peakQP = s->peakFloor;
++        if (f) {
++            if (fscanf(f, "%lld %d %llu %d", &stamp, &kbps, &generation, &bytes) == 4 &&
++                stamp <= now && stamp >= now - 3 && kbps >= 1000 && kbps <= 150000 &&
++                bytes >= 16000 && bytes <= 128000 && cfg->bitrate == kbps * 1000) {
++                s->peakBytes = bytes;
++                s->peakQP = bytes >= 64000 ? 22 : bytes >= 48000 ? 25 :
++                            bytes >= 36000 ? 28 : bytes >= 26000 ? 30 : 32;
++            }
++            fclose(f);
++        }
++        if (!s->peakBytes) s->overshoot = 0;
++    }
++    if (s->peakFloor && disp < 0 && (s->peakHold || idr || !s->frames || s->overshoot)) {
++        cfg->peak_qp = s->peakQP;
 +        if (s->peakHold && !idr) cfg->peak_qp -= (3 - (int)s->peakHold) * 3;
 +        if (s->peakHold) --s->peakHold;
++        if (s->overshoot) {
++            int guard = s->peakQP + 2 * s->overshoot--;
++            if (guard > cfg->peak_qp) cfg->peak_qp = guard;
++        }
 +    }
      s->q[i].ok = (disp < 0 ? enc_submit(&s->enc, idr, &s->q[i].ticket) : enc_submit_ex(&s->enc, idr, b, disp, &s->q[i].ticket)) == 0;
 +    cfg->peak_qp = 0;
@@ -188,7 +221,7 @@ index 6528d9c..18e5a7a 100644
      s->q[i].tCall = now_ms() - tEntry;
      s->qt++; s->coded++;
      pthread_cond_broadcast(&s->cv);
-@@ -750,7 +841,7 @@ static OSStatus e_encodeFrame(VTVideoEncoderRef e, VTEncoderFrameRef frame, CVIm
+@@ -750,7 +874,7 @@ static OSStatus e_encodeFrame(VTVideoEncoderRef e, VTEncoderFrameRef frame, CVIm
              const int f = (int)(1 / dt + 0.5);
              if (f != s->enc.cfg.fps) {
                  LOG("frame rate %d from the time stamps (was %d)", f, s->enc.cfg.fps);
@@ -197,7 +230,7 @@ index 6528d9c..18e5a7a 100644
                  s->enc.cfg.fps = s->fps = f;
              }
          }
-@@ -840,9 +931,76 @@ static OSStatus e_encodeFrame(VTVideoEncoderRef e, VTEncoderFrameRef frame, CVIm
+@@ -840,9 +964,76 @@ static OSStatus e_encodeFrame(VTVideoEncoderRef e, VTEncoderFrameRef frame, CVIm
          }
          if (--s->dumpYuvLeft == 0) { fclose(s->dumpYuv); s->dumpYuv = NULL; }
      }
