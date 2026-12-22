@@ -1,5 +1,5 @@
 diff --git a/vendor/nvenc/vt/nvencvt.c b/vendor/nvenc/vt/nvencvt.c
-index 6528d9c..68432d2 100644
+index 6528d9c..0e87b45 100644
 --- a/vendor/nvenc/vt/nvencvt.c
 +++ b/vendor/nvenc/vt/nvencvt.c
 @@ -286,12 +286,32 @@ static bool copy_data(CFTypeRef v, uint8_t *dst, CFIndex n)
@@ -36,3 +36,26 @@ index 6528d9c..68432d2 100644
      else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameInterval)) s->maxKeyInterval = num(v, 0);
      else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration)) { if (!s->maxKeyInterval && num(v, 0) > 0) s->maxKeyInterval = num(v, 0) * (s->fps ? s->fps : 60); }
      else if (CFEqual(key, kVTCompressionPropertyKey_ExpectedFrameRate)) { s->fps = num(v, 0); s->fpsKnown = s->fps > 0; }
+@@ -697,7 +717,22 @@ static void submit(State *s, VTEncoderFrameRef frame, CVPixelBufferRef img, CMTi
+     // on every sample ("DTS is invalid"), also when this encoder gives them none (HEVC on the GTX 1650, H.264 Baseline)
+     s->q[i].dts = s->av1 ? kCMTimeInvalid : disp < 0 ? pts : s->coded == 0 ? CMTimeSubtract(pts, d) : s->ptsRing[(s->coded - 1) % 64];
+     s->q[i].tEntry = tEntry; s->q[i].tTile = now_ms() - tTile0;
++    // Optional A16 recovery budget. Only affect the setup of this forced HEVC
++    // picture, never the first frame, negotiated rate, or the next P picture.
++    EncConfig *cfg = &s->enc.cfg;
++    const int oldRate = cfg->bitrate, oldMax = cfg->max_bitrate, oldVBV = cfg->vbv_bits;
++    if (idr && s->frames && disp < 0 && s->realTime && s->hevc && !s->ten &&
++        !s->cbr && cfg->rc_mode == 18 && cfg->fps == 60 && oldRate > 12000000 &&
++        cfg->width == 2560 && cfg->height == 1440) {
++        const char *opt = getenv("NVENCVT_A16_RECOVERY");
++        if (opt && !strcmp(opt, "1")) {
++            cfg->bitrate = cfg->max_bitrate = 12000000;
++            cfg->vbv_bits = 2 * (12000000 / cfg->fps);
++            LOG("A16 recovery budget: %d -> 12000000 for one picture", oldRate);
++        }
++    }
+     s->q[i].ok = (disp < 0 ? enc_submit(&s->enc, idr, &s->q[i].ticket) : enc_submit_ex(&s->enc, idr, b, disp, &s->q[i].ticket)) == 0;
++    cfg->bitrate = oldRate; cfg->max_bitrate = oldMax; cfg->vbv_bits = oldVBV;
+     s->q[i].tCall = now_ms() - tEntry;
+     s->qt++; s->coded++;
+     pthread_cond_broadcast(&s->cv);
