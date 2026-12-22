@@ -1,8 +1,18 @@
 diff --git a/vendor/nvenc/vt/nvencvt.c b/vendor/nvenc/vt/nvencvt.c
-index 6528d9c..0e87b45 100644
+index 6528d9c..55e3195 100644
 --- a/vendor/nvenc/vt/nvencvt.c
 +++ b/vendor/nvenc/vt/nvencvt.c
-@@ -286,12 +286,32 @@ static bool copy_data(CFTypeRef v, uint8_t *dst, CFIndex n)
+@@ -107,6 +107,9 @@ typedef struct {
+     bool lowLatency;                // EnableLowLatencyRateControl (encoder specification): P pictures only, no look-ahead
+     bool reorder;                   // AllowFrameReordering (true unless the client turns it off)
+     unsigned frames;
++    uint8_t sceneLuma[32 * 18];
++    unsigned sceneQuiet, sceneHold, sceneCooldown;
++    bool sceneValid;
+     // B pictures (T7.03; AllowFrameReordering true and RealTime not true, H.264 Main/High 4:2:0 and HEVC): up to bf
+     // input frames wait (retained) for the anchor after them; the anchor is encoded first, then they are as B pictures
+     int bf;                         // B pictures between anchors, 0 = off
+@@ -286,12 +289,32 @@ static bool copy_data(CFTypeRef v, uint8_t *dst, CFIndex n)
      CFDataGetBytes(v, CFRangeMake(0, n), dst); return true;
  }
  
@@ -36,7 +46,7 @@ index 6528d9c..0e87b45 100644
      else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameInterval)) s->maxKeyInterval = num(v, 0);
      else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration)) { if (!s->maxKeyInterval && num(v, 0) > 0) s->maxKeyInterval = num(v, 0) * (s->fps ? s->fps : 60); }
      else if (CFEqual(key, kVTCompressionPropertyKey_ExpectedFrameRate)) { s->fps = num(v, 0); s->fpsKnown = s->fps > 0; }
-@@ -697,7 +717,22 @@ static void submit(State *s, VTEncoderFrameRef frame, CVPixelBufferRef img, CMTi
+@@ -697,7 +720,22 @@ static void submit(State *s, VTEncoderFrameRef frame, CVPixelBufferRef img, CMTi
      // on every sample ("DTS is invalid"), also when this encoder gives them none (HEVC on the GTX 1650, H.264 Baseline)
      s->q[i].dts = s->av1 ? kCMTimeInvalid : disp < 0 ? pts : s->coded == 0 ? CMTimeSubtract(pts, d) : s->ptsRing[(s->coded - 1) % 64];
      s->q[i].tEntry = tEntry; s->q[i].tTile = now_ms() - tTile0;
@@ -59,3 +69,51 @@ index 6528d9c..0e87b45 100644
      s->q[i].tCall = now_ms() - tEntry;
      s->qt++; s->coded++;
      pthread_cond_broadcast(&s->cv);
+@@ -840,9 +878,47 @@ static OSStatus e_encodeFrame(VTVideoEncoderRef e, VTEncoderFrameRef frame, CVIm
+         }
+         if (--s->dumpYuvLeft == 0) { fclose(s->dumpYuv); s->dumpYuv = NULL; }
+     }
++    // A large inter picture after a static desktop can overshoot the real-time VBV.
++    // Keep a sparse luma reference for up to six transition frames, including fades.
++    bool sceneCut = false;
++    const char *sceneOpt = getenv("NVENCVT_A16_SCENE");
++    if (sceneOpt && !strcmp(sceneOpt, "1") && s->hevc && s->realTime && !s->bf &&
++        !s->c444 && !bgra && !l10r && s->enc.cfg.rc_mode == 18 && s->enc.cfg.fps == 60) {
++        const uint8_t *base = CVPixelBufferGetBaseAddressOfPlane(img, 0);
++        size_t stride = CVPixelBufferGetBytesPerRowOfPlane(img, 0);
++        if (base) {
++            uint8_t now[32 * 18];
++            unsigned changed = 0, delta = 0;
++            for (int y = 0; y < 18; ++y) {
++                const uint8_t *row = base + stride * ((2*y+1)*s->height/36);
++                for (int x = 0; x < 32; ++x) {
++                    int i = y*32+x, px = (2*x+1)*s->width/64;
++                    now[i] = p010 ? (uint8_t)(((const uint16_t *)row)[px] >> 8) : row[px];
++                    int d = abs((int)now[i] - s->sceneLuma[i]);
++                    changed += d >= 12;
++                    delta += d;
++                }
++            }
++            if (s->sceneCooldown) --s->sceneCooldown;
++            if (s->sceneValid && changed <= 12 && delta < 576*2) {
++                if (s->sceneQuiet < 18) ++s->sceneQuiet;
++                s->sceneHold = 0;
++            } else if (s->sceneQuiet >= 18 && !s->sceneCooldown) {
++                sceneCut = changed >= 144 && delta >= 576*9;
++                if (sceneCut || ++s->sceneHold >= 6) s->sceneQuiet = s->sceneHold = 0;
++            } else s->sceneQuiet = s->sceneHold = 0;
++            if (!s->sceneHold) memcpy(s->sceneLuma, now, sizeof now);
++            s->sceneValid = true;
++        }
++    }
+     CVPixelBufferUnlockBaseAddress(img, kCVPixelBufferLock_ReadOnly);
+     bool forceIdr = false;
+     if (props) { CFTypeRef k = CFDictionaryGetValue(props, kVTEncodeFrameOptionKey_ForceKeyFrame); forceIdr = k && CFGetTypeID(k) == CFBooleanGetTypeID() && CFBooleanGetValue(k); }
++    if (sceneCut && !forceIdr) {
++        LOG("A16 scene refresh frame %u", s->frames);
++        forceIdr = true;
++    }
++    if (forceIdr) s->sceneCooldown = 60;
+     if (s->bf) {   // reordering (T7.03): anchors wait for nothing, the frames before one wait for it
+         s->ptsRing[s->disp % 64] = pts;
+         const int period = s->enc.cfg.idr_period;
