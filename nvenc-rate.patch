@@ -33,7 +33,7 @@ index f11d0a9..76e4321 100644
      int slices;                     // slices per picture, whole MB rows (1..ENC_MAX_SLICES)
      bool spin;                      // wait for the engine by spinning only (default: spin 50 us, then sleep on the NVENC event)
 diff --git a/vendor/nvenc/vt/nvencvt.c b/vendor/nvenc/vt/nvencvt.c
-index 6528d9c..be38309 100644
+index 6528d9c..60018aa 100644
 --- a/vendor/nvenc/vt/nvencvt.c
 +++ b/vendor/nvenc/vt/nvencvt.c
 @@ -107,6 +107,15 @@ typedef struct {
@@ -43,7 +43,7 @@ index 6528d9c..be38309 100644
 +    uint8_t sceneLuma[32 * 18];
 +    unsigned sceneQuiet, sceneHold, sceneCooldown;
 +    bool sceneValid;
-+    unsigned peakHold;
++    unsigned peakHold, peakQuiet;
 +    int peakFloor;
 +    bool peakTrace;
 +    bool refreshPending;
@@ -170,7 +170,7 @@ index 6528d9c..be38309 100644
                  s->enc.cfg.fps = s->fps = f;
              }
          }
-@@ -840,9 +911,68 @@ static OSStatus e_encodeFrame(VTVideoEncoderRef e, VTEncoderFrameRef frame, CVIm
+@@ -840,9 +911,76 @@ static OSStatus e_encodeFrame(VTVideoEncoderRef e, VTEncoderFrameRef frame, CVIm
          }
          if (--s->dumpYuvLeft == 0) { fclose(s->dumpYuv); s->dumpYuv = NULL; }
      }
@@ -185,7 +185,7 @@ index 6528d9c..be38309 100644
 +        size_t stride = CVPixelBufferGetBytesPerRowOfPlane(img, 0);
 +        if (base) {
 +            uint8_t now[32 * 18];
-+            unsigned changed = 0, delta = 0;
++            unsigned changed = 0, subtle = 0, delta = 0;
 +            for (int y = 0; y < 18; ++y) {
 +                const uint8_t *row = base + stride * ((2*y+1)*s->height/36);
 +                for (int x = 0; x < 32; ++x) {
@@ -193,11 +193,19 @@ index 6528d9c..be38309 100644
 +                    now[i] = p010 ? (uint8_t)(((const uint16_t *)row)[px] >> 8) : row[px];
 +                    int d = abs((int)now[i] - s->sceneLuma[i]);
 +                    changed += d >= 12;
++                    subtle += d >= 2;
 +                    delta += d;
 +                }
 +            }
-+            if (s->peakFloor && s->sceneValid && changed >= 96 && delta >= 576*6)
-+                s->peakHold = 3;
++            // Guard the first picture after idle, including a low-contrast fade.
++            // Never keep raising the QP floor throughout continuous motion.
++            if (s->peakFloor && s->sceneValid) {
++                if (s->peakQuiet >= 8 && subtle >= 58 && delta >= 288)
++                    s->peakHold = 3;
++                if (subtle < 58 && delta < 576) {
++                    if (s->peakQuiet < 8) ++s->peakQuiet;
++                } else s->peakQuiet = 0;
++            }
 +            if (s->sceneCooldown) --s->sceneCooldown;
 +            if (s->sceneValid && changed <= 12 && delta < 576*2) {
 +                if (s->sceneQuiet < 18) ++s->sceneQuiet;

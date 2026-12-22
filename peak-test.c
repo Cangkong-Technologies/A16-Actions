@@ -1,6 +1,7 @@
 // clang -arch x86_64 -O2 peak-test.c -o peak-test
 // ./peak-test hevc 360 60 out.hevc. TEN=1 selects P010. FADE=1 enables a ramp.
 // RATE is in bits/s. FORCE_CUT=1 requests IDRs at the start of each transition.
+// STILL=1 displays a stationary detail pattern after the transition.
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -111,7 +112,7 @@ int main(int argc,char**argv){
  if(!getenv("DYLD_INSERT_LIBRARIES"))return 2;
  P keys[]={K(kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder),K(kVTVideoEncoderSpecification_EncoderID),NULL};
  P vals[]={K(kCFBooleanTrue),CFStringCreateWithCString(NULL,hevc?"com.nvmtl.videoencoder.hevc.nvenc":"com.nvmtl.videoencoder.avc.nvenc",0x08000100),NULL};
- int nk=getenv("AUTO_VT")?1:2;
+ int nk=getenv("USE_ENCODER_ID")?2:1;
  if(getenv("A16_LLRC")){
   keys[nk]=CFStringCreateWithCString(NULL,"EnableLowLatencyRateControl",0x08000100);
   vals[nk++]=K(kCFBooleanTrue);
@@ -172,7 +173,8 @@ int main(int argc,char**argv){
   if(fps){double delay=t0+(double)i/fps-now();if(delay>0)usleep(delay*1e6);}
   int refresh=i==0||(getenv("FORCE_CUT") && i%120==90);
   starts[i]=now();unsigned flags=0;
-  CHECK(VTCompressionSessionEncodeFrame(enc,buffers[i%120<90?0:1+i%120-90],(T){i,60,1,0},(T){1,60,1,0},refresh?force:NULL,&starts[i],&flags));
+  int index=i%120<90 ? 0 : (getenv("STILL") ? 1 : 1+i%120-90);
+  CHECK(VTCompressionSessionEncodeFrame(enc,buffers[index],(T){i,60,1,0},(T){1,60,1,0},refresh?force:NULL,&starts[i],&flags));
  }
  CHECK(VTCompressionSessionCompleteFrames(enc,(T){0}));
  double dt=now()-t0,cp=cpu()-c0;
