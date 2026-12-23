@@ -1,0 +1,107 @@
+--- a/plugin/NVMTLObjects.h
++++ b/plugin/NVMTLObjects.h
+@@ -141,6 +141,7 @@
+   unsigned _nEncSealed;
+   CFTimeInterval _gpuStart, _gpuEnd;
+   CFTimeInterval _legacyKernelStart, _legacyKernelEnd;
++  uint64_t _nmQ, _nmCap, _nmCB, _nmRender, _nmCommit, _nmLock, _nmSeal;
+   uint64_t _cbtSeq, _cbtCreate, _cbtCommit, _cbtWait0; unsigned _cbtND; char _cbtK[40];   // NVMTL_CB_TIME (dev)
+   nvmtl_gpu_interval _gpuTiming; BOOL _gpuTimingSeen, _gpuTimingInvalid;
+   NSMutableArray *_parts, *_scheduledHandlers;
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -16,6 +16,21 @@
+ 
+ #import "NVMTLObjects.h"
+ #import <objc/runtime.h>
++#import <os/log.h>
++#import <mach/mach_time.h>
++static inline uint64_t nmWSNow(void) {
++    static mach_timebase_info_data_t tb;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{ mach_timebase_info(&tb); });
++    uint64_t t=mach_absolute_time();
++    return t / tb.denom * tb.numer / 1000;
++}
++static inline BOOL nmWSProcess(void) {
++    static BOOL isWS;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{ isWS=getprogname() && !strcmp(getprogname(),"WindowServer"); });
++    return isWS;
++}
+ #import <objc/message.h>
+ static int nvmtl_trace_on(void);
+ // NVMTL_CB_TIME=1 (dev builds): one line per command buffer with its host and GPU timeline, so an app's idle GPU time can
+@@ -7551,6 +7566,7 @@
+     return p;
+ }
+ - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
++    if (_nmQ && !_nmRender) _nmRender=nmWSNow();
+     nvmtl_g79_flush(self);
+     NVMTLRenderCommandEncoder *e = [NVMTLRenderCommandEncoder new];
+     _nEnc++;
+@@ -7876,10 +7892,12 @@
+ - (void)dealloc { nvmtl_vk_queue_destroy(&_q); }
+ - (id<MTLCommandBuffer>)commandBuffer {
+     dispatch_semaphore_t cap = nil;
++    const uint64_t qStart=nmWSProcess()?nmWSNow():0;
+     if (nvmtl_async_commit_on()) {
+         @synchronized ([NVMTLCommandQueue class]) { if (!_capacity) _capacity = dispatch_semaphore_create(_capacityCount ? _capacityCount : 64); cap = _capacity; }
+         dispatch_semaphore_wait(cap, DISPATCH_TIME_FOREVER);
+     }
++    const uint64_t qCap=qStart?nmWSNow():0;
+     NVMTLCommandBuffer *cb = [NVMTLCommandBuffer new];
+     if (!cb) { if (cap) dispatch_semaphore_signal(cap); return nil; }
+     cb->_queue = self; cb->_capacityHeld = cap != nil;
+@@ -7897,6 +7915,7 @@
+         nvlog("queue: command buffer begin FAILED in %s - the caller gets nil", getprogname());
+         return nil;
+     }
++    if(qStart){ cb->_nmQ=qStart; cb->_nmCap=qCap; cb->_nmCB=nmWSNow(); }
+     return cb;
+ }
+ - (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences { return [self commandBuffer]; }
+--- a/plugin/NVMTLEventSync.m
++++ b/plugin/NVMTLEventSync.m
+@@ -225,11 +225,22 @@
+         }
+         holds->dirtied = dirtied;
+     }
++    uint64_t dirty=cb->_nmQ?nmWSNow():0, marking=0, marked=0;
+     @synchronized (nvmtl_ws_lock()) {
+         if (!nvmtl_ws_pending_holds) nvmtl_ws_pending_holds = [NSCountedSet new];
++        if(dirty) marking=nmWSNow();
+         for (NSNumber *n in ids) { [nvmtl_ws_pending_holds addObject:n]; nvmtl_ws_mark(n.unsignedIntValue, YES); }
++        if(dirty) marked=nmWSNow();
+     }
+     objc_setAssociatedObject(cb, nvmtl_ws_marks_key, holds, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++    // No IOSurface IDs, content, pointer values, application names or labels.
++    if(marked){
++        static os_log_t log;
++        static dispatch_once_t once;
++        dispatch_once(&once, ^{ log=os_log_create("org.nullmoth.panelclock","timing"); });
++        os_log_info(log,"NMWS1 %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}lu",
++            cb->_nmQ,cb->_nmCap,cb->_nmCB,cb->_nmRender,cb->_nmCommit,cb->_nmLock,cb->_nmSeal,dirty,marking,marked,(unsigned long)ids.count);
++    }
+ }
+ // The GPU has finished part index of cb. Without the early ordering, returns every texture of the part for nvmtlSurfaceOut
+ // and keeps the marks until the end of the command buffer (nvmtl_ws_mark_ready), as before. With it, returns nothing:
+@@ -815,8 +826,10 @@
+     return YES;
+ }
+ - (void)nvmtlSubmitWithEvents {
++    const uint64_t entry=_nmQ?nmWSNow():0;
+     @synchronized ([NVMTLCommandBuffer class]) {
+         if (_committed) return;
++        if (entry) { _nmCommit=entry; _nmLock=nmWSNow(); }
+         [self nvmtlReserveQueue];
+         _committed = YES; _commitMarking = YES;
+         if (!__atomic_load_n(&_rep, __ATOMIC_ACQUIRE)) __atomic_store_n(&_rep, nvmtl_ep_enter(), __ATOMIC_RELEASE);
+@@ -826,6 +839,7 @@
+     // the commit's kernel marks can wait for the accelerator lock, so they go in outside the class lock (see
+     // nvmtl_ws_mark_pending). This command buffer is committed and holds its queue reservation, but nothing submits it
+     // (_commitMarking stops the submit-ahead pass) or completes it (it is not pending yet) before its marks are in.
++    if(entry) _nmSeal=nmWSNow();
+     nvmtl_ws_mark_pending(self);
+     @synchronized ([NVMTLCommandBuffer class]) {
+         _commitMarking = NO;

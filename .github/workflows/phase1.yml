@@ -24,9 +24,6 @@ jobs:
   build:
     runs-on: ${{ inputs.host || 'macos-15' }}
     timeout-minutes: 30
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
-      TARGET: ${{ inputs.target }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -39,55 +36,34 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          repository: laapiece/VirtioGPU
-          ref: d8cfd502984ed91ec5e1a6b8ae193d61f5939967
-          path: VirtioGPU
+          repository: KhronosGroup/Vulkan-Headers
+          ref: 9fbc2a782ee3f8a4db64e7d991e23da75e893f44
+          path: headers
           persist-credentials: false
-      - name: Check patches, SDK and frame copy
-        run: |
-          xcodebuild -version
-          sdk=$(xcrun --sdk macosx --show-sdk-path)
-          test -f "$sdk/System/Library/Frameworks/Kernel.framework/Headers/IOKit/graphics/IOFramebuffer.h"
-          for repo in NullMoth VirtioGPU; do
-            git -C "$repo" apply --check "$PWD/$repo.patch"
-            git -C "$repo" apply "$PWD/$repo.patch"
-          done
-          xcrun clang++ -std=c++17 -O2 test-phase1.cpp -o "$RUNNER_TEMP/test-phase1"
-          "$RUNNER_TEMP/test-phase1"
-      - name: Optional privileged virtual output
-        if: inputs.panel_reader
-        run: |
-          git apply --check panel-reader.patch
-          git apply panel-reader.patch
-          cp NMPanelReader.hpp ring115.h VirtioGPU/src/
-          xcrun clang++ -std=c++17 -O2 test-phase1.cpp -o "$RUNNER_TEMP/test-phase1"
-          "$RUNNER_TEMP/test-phase1"
-      - name: NVIDIA 620.70.06
-        if: inputs.target == 'all'
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          repository: NVIDIA/open-gpu-kernel-modules
-          ref: e6a2e01579fbbd1ca2ed43fef2ee2589e9bd8bd9
-          path: nvidia-src
-          persist-credentials: false
-      - name: Prepare Darwin headers and build x86_64 kexts
+      - name: Build x86_64 timing plugin
         run: |
           set -eo pipefail
-          bash ci-build.sh "$TARGET" 2>&1 | tee phase1.log
-      - name: Save verified unsigned bundles
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+          export DEVELOPER_DIR=$(ls -d /Applications/Xcode_26*.app/Contents/Developer | sort -V | tail -1)
+          xcodebuild -version
+          git -C NullMoth apply --check "$PWD/metal-clock.patch"
+          git -C NullMoth apply "$PWD/metal-clock.patch"
+          cd NullMoth/plugin
+          xcrun clang -arch x86_64 -mmacosx-version-min=15.0 -bundle -fobjc-arc -O1 -DNVMTL_RELEASE=1 \
+            -Wno-protocol -Wno-incomplete-implementation -Werror=unguarded-availability-new \
+            -I../../headers/include -o ../../NVMTLDriver NVMTLDevice.m nvmtl_dlss.c dlss/elfhost.c dlss/lnxlibc.c \
+            -framework Foundation -framework Metal -framework IOSurface -framework IOKit -framework CoreFoundation -framework MetalFX -liconv
+          cd ../..
+          xcrun lipo NVMTLDriver -verify_arch x86_64
+          codesign -s - --identifier com.nullmoth.NVMTLDriver NVMTLDriver
+          codesign --verify NVMTLDriver
+          shasum -a 256 NVMTLDriver > SHA256SUMS
+          strings -a NVMTLDriver > build.strings
+          grep -q NVMTL_FLAVOR=release build.strings
+          grep -q NMWS1 build.strings
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: A16-${{ inputs.target }}-x86_64-unsigned
-          path: phase1.tar.gz
-          if-no-files-found: error
-          retention-days: 7
-      - name: Save compiler diagnostics
-        if: always()
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
-        with:
-          name: A16-build-logs
+          name: Metal-clock
           path: |
-            phase1.log
-            phase1-build.*/**/*.err
-          if-no-files-found: ignore
-          retention-days: 7
+            NVMTLDriver
+            SHA256SUMS
+          retention-days: 3
