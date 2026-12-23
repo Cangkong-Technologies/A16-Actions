@@ -15,7 +15,7 @@ on:
       host:
         description: Build runner
         type: choice
-        options: [macos-15, macos-15-intel]
+        options: [macos-15, macos-15-intel, macos-26]
         default: macos-15
         required: true
 permissions:
@@ -24,6 +24,49 @@ jobs:
   build:
     runs-on: ${{ inputs.host || 'macos-15' }}
     timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: nullmoth/nvidia-macos-driver
+          ref: f2ca179bedcfb96eeff35aec2947648a434850c2
+          path: NullMoth
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: KhronosGroup/Vulkan-Headers
+          ref: 9fbc2a782ee3f8a4db64e7d991e23da75e893f44
+          path: headers
+          persist-credentials: false
+      - name: Build x86_64 timing plugin
+        run: |
+          set -eo pipefail
+          export DEVELOPER_DIR=$(ls -d /Applications/Xcode_26*.app/Contents/Developer | sort -V | tail -1)
+          xcodebuild -version
+          git -C NullMoth apply --check "$PWD/metal-clock.patch"
+          git -C NullMoth apply "$PWD/metal-clock.patch"
+          cd NullMoth/plugin
+          xcrun clang -arch x86_64 -mmacosx-version-min=15.0 -bundle -fobjc-arc -O1 -DNVMTL_RELEASE=1 \
+            -Wno-protocol -Wno-incomplete-implementation -Werror=unguarded-availability-new \
+            -I../../headers/include -o ../../NVMTLDriver NVMTLDevice.m nvmtl_dlss.c dlss/elfhost.c dlss/lnxlibc.c \
+            -framework Foundation -framework Metal -framework IOSurface -framework IOKit -framework CoreFoundation -framework MetalFX -liconv
+          cd ../..
+          xcrun lipo NVMTLDriver -verify_arch x86_64
+          codesign -s - --identifier com.nullmoth.NVMTLDriver NVMTLDriver
+          codesign --verify NVMTLDriver
+          shasum -a 256 NVMTLDriver > SHA256SUMS
+          strings -a NVMTLDriver > build.strings
+          grep -q NVMTL_FLAVOR=release build.strings
+          grep -q NMWS1 build.strings
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: Metal-clock
+          path: |
+            NVMTLDriver
+            SHA256SUMS
+          retention-days: 3
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
