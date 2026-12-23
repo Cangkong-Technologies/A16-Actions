@@ -1,0 +1,102 @@
+--- a/VirtioGPU/src/NMScanout.hpp
++++ b/VirtioGPU/src/NMScanout.hpp
+@@ -4,6 +4,7 @@
+ #include "VirtioGPUDevice.hpp"
+ #include <IOKit/IOLocks.h>
+ #include <kern/thread_call.h>
++#include "ring115.h"
+ #endif
+ 
+ class NMScanout {
+@@ -50,6 +51,25 @@
+ #endif
+     }
+     IOService *owner = nullptr;
++#ifndef NMV_HOST_TEST
++    IOBufferMemoryDescriptor *mirror=nullptr;
++    uint64_t serial=0;
++public:
++    bool subscribe(IOBufferMemoryDescriptor *m) {
++        if(!lock)return false;
++        IOLockLock(lock);
++        bool ok=work && !failed && !mirror && bytes==NM_BYTES;
++        if(ok)mirror=m;
++        IOLockUnlock(lock);
++        return ok;
++    }
++    void unsubscribe(IOBufferMemoryDescriptor *m) {
++        IOLockLock(lock);
++        if(mirror==m)mirror=nullptr;
++        IOLockUnlock(lock);
++    }
++private:
++#endif
+ 
+     static IOBufferMemoryDescriptor *alloc(unsigned size) {
+         auto *m = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+@@ -89,12 +109,23 @@
+         // Only this serialized worker advances writeSlot. Never reuse the
+         // device's half until its TRANSFER has completed.
+         const bool overlap=seq && s->slots==2;
++#ifndef NMV_HOST_TEST
++        auto *dest=s->mirror;
++        if(dest)dest->retain();
++#endif
+         if (overlap) {
+             s->captured=seq;
+             s->transferring=true;
+             s->writeSlot^=1;
+             IOLockUnlock(s->lock);
+         }
++#ifndef NMV_HOST_TEST
++        if(dest){
++            nm_send(static_cast<NMRing *>(dest->getBytesNoCopy()),
++                    static_cast<char *>(s->backing->getBytesNoCopy())+offset,++s->serial);
++            dest->release();
++        }
++#endif
+         bool sent=s->device.transferToHost(1, s->width, s->height,offset);
+         const auto transferWait=s->device.waitSample();
+         if (overlap) {
+--- a/NullMoth/kexts/NMGopFB/gopfb.cpp
++++ b/NullMoth/kexts/NMGopFB/gopfb.cpp
+@@ -41,6 +41,7 @@
+ #include "../NVRM/nvrm_off.h"
+ #include "nm_virtio_frame.h"
+ #include "NMScanout.hpp"
++#include "NMPanelReader.hpp"
+ #endif
+ 
+ #define GFBLOG(fmt, ...) IOLog("NMGopFB: " fmt "\n", ##__VA_ARGS__)
+@@ -106,6 +107,21 @@
+     bool adoptFirmwareFramebuffer(IOPCIDevice *pci);
+ 
+ public:
++#ifdef NM_VIRTIO
++    using IOFramebuffer::newUserClient;
++    IOReturn newUserClient(task_t task,void *sid,UInt32 type,OSDictionary *props,IOUserClient **ret) override {
++        if(type!=0x4e4d5231)return IOFramebuffer::newUserClient(task,sid,type,props,ret);
++        if(kauth_getuid()!=0 || fStopping || fWidth!=2560 || fHeight!=1440)return kIOReturnNotPermitted;
++        NMPanelReader *c=OSTypeAlloc(NMPanelReader);
++        if(!c)return kIOReturnNoMemory;
++        if(!c->initWithTask(task,sid,type,props) || !c->attach(this)){c->release();return kIOReturnError;}
++        if(!c->start(this)){c->detach(this);c->release();return kIOReturnError;}
++        if(!c->bindOutput(&fOutput)){c->terminate();c->release();return kIOReturnBusy;}
++        *ret=c;
++        return kIOReturnSuccess;
++    }
++
++#endif
+     IOService *probe(IOService *provider, SInt32 *score) override;
+     bool start(IOService *provider) override;
+     void stop(IOService *provider) override;
+--- a/NullMoth/kexts/NMGopFB/Info.plist
++++ b/NullMoth/kexts/NMGopFB/Info.plist
+@@ -22,6 +22,7 @@
+     </dict>
+   </dict>
+   <key>OSBundleLibraries</key><dict>
++    <key>com.apple.kpi.bsd</key><string>8.0</string>
+     <key>com.apple.kpi.iokit</key><string>8.0</string>
+     <key>com.apple.kpi.libkern</key><string>8.0</string>
+     <key>com.apple.kpi.mach</key><string>8.0</string>

@@ -2,6 +2,10 @@ name: A16 Phase 1
 on:
   workflow_dispatch:
     inputs:
+      panel_reader:
+        description: Experimental privileged QHD virtual display output
+        type: boolean
+        default: false
       target:
         description: Components to compile
         type: choice
@@ -48,6 +52,14 @@ jobs:
             git -C "$repo" apply --check "$PWD/$repo.patch"
             git -C "$repo" apply "$PWD/$repo.patch"
           done
+          xcrun clang++ -std=c++17 -O2 test-phase1.cpp -o "$RUNNER_TEMP/test-phase1"
+          "$RUNNER_TEMP/test-phase1"
+      - name: Optional privileged virtual output
+        if: inputs.panel_reader
+        run: |
+          git apply --check panel-reader.patch
+          git apply panel-reader.patch
+          cp NMPanelReader.hpp ring115.h VirtioGPU/src/
           xcrun clang++ -std=c++17 -O2 test-phase1.cpp -o "$RUNNER_TEMP/test-phase1"
           "$RUNNER_TEMP/test-phase1"
       - name: NVIDIA 620.70.06
