@@ -1,6 +1,6 @@
 diff --git a/src/NMScanout.hpp b/src/NMScanout.hpp
 new file mode 100644
-index 0000000..1874477
+index 0000000..05c2264
 --- /dev/null
 +++ b/src/NMScanout.hpp
 @@ -0,0 +1,268 @@
@@ -160,7 +160,7 @@ index 0000000..1874477
 +            s->owner->setProperty("NMVirtioFrameFlushes", s->gpuFlushes, 64);
 +            s->owner->setProperty("NMVirtioTransfers", s->transfers, 64);
 +            s->owner->setProperty("NMVirtioSequence", seq, 64);
-+            if (seq) s->owner->setProperty("NMVirtioTimingV2",
++            if (seq) s->owner->setProperty("NMVirtioTimingV3",
 +                static_cast<void *>(s->timing),static_cast<unsigned>(sizeof(s->timing)));
 +        }
 +    }
@@ -455,10 +455,10 @@ index de7a988..730421f 100644
  struct __attribute__((packed)) virtio_gpu_config {
      uint32_t events_read;
 diff --git a/src/VirtioQueue.cpp b/src/VirtioQueue.cpp
-index 3e30ee6..3c072c7 100644
+index 3e30ee6..bb9ec31 100644
 --- a/src/VirtioQueue.cpp
 +++ b/src/VirtioQueue.cpp
-@@ -5,6 +5,18 @@
+@@ -5,6 +5,27 @@
  #include "VirtioQueue.hpp"
  #include <IOKit/IOLib.h>
  #include <libkern/OSAtomic.h>
@@ -474,10 +474,19 @@ index 3e30ee6..3c072c7 100644
 +    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
 +    return ns/1000;
 +}
++
++// Compiler barriers only. Do not insert a new device or CPU fence around MMIO.
++static inline uint64_t stampNs() {
++    __asm__ volatile("" ::: "memory");
++    uint64_t ns=0;
++    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++    __asm__ volatile("" ::: "memory");
++    return ns;
++}
 
  #define VQUEUE_LOG(fmt, ...) IOLog("[VirtioQueue:%d] " fmt "\n", mQueueIndex, ##__VA_ARGS__)
 
-@@ -16,7 +28,7 @@ VirtioQueue::~VirtioQueue() { free(); }
+@@ -16,7 +37,7 @@ VirtioQueue::~VirtioQueue() { free(); }
  bool VirtioQueue::init(IOPCIDevice* pciDevice,
                         volatile virtio_pci_common_cfg* commonCfg,
                         volatile uint8_t* notifyBase,
@@ -486,7 +495,7 @@ index 3e30ee6..3c072c7 100644
                         uint16_t queueIndex)
  {
      (void)pciDevice;
-@@ -26,7 +38,10 @@ bool VirtioQueue::init(IOPCIDevice* pciDevice,
+@@ -26,7 +47,10 @@ bool VirtioQueue::init(IOPCIDevice* pciDevice,
      OSSynchronizeIO();
 
      uint16_t maxSize = commonCfg->queue_size;
@@ -498,7 +507,7 @@ index 3e30ee6..3c072c7 100644
 
      mQueueSize = (maxSize < VIRTQ_SIZE) ? maxSize : VIRTQ_SIZE;
      if (maxSize != mQueueSize) {
-@@ -39,11 +54,13 @@ bool VirtioQueue::init(IOPCIDevice* pciDevice,
+@@ -39,11 +63,13 @@ bool VirtioQueue::init(IOPCIDevice* pciDevice,
      const size_t usedSize  = sizeof(uint16_t) * 3 + sizeof(virtq_used_elem) * mQueueSize;
 
      auto allocDMA = [](size_t size) -> IOBufferMemoryDescriptor* {
@@ -514,7 +523,7 @@ index 3e30ee6..3c072c7 100644
      };
 
      mDescTableMem = allocDMA(descSize);
-@@ -58,15 +75,6 @@ bool VirtioQueue::init(IOPCIDevice* pciDevice,
+@@ -58,15 +84,6 @@ bool VirtioQueue::init(IOPCIDevice* pciDevice,
          return false;
      }
 
@@ -530,7 +539,7 @@ index 3e30ee6..3c072c7 100644
      mDescTable = static_cast<volatile virtq_desc*>(mDescTableMem->getBytesNoCopy());
      mAvailRing = static_cast<volatile virtq_avail*>(mAvailRingMem->getBytesNoCopy());
      mUsedRing  = static_cast<volatile virtq_used*>(mUsedRingMem->getBytesNoCopy());
-@@ -75,6 +83,7 @@ bool VirtioQueue::init(IOPCIDevice* pciDevice,
+@@ -75,6 +92,7 @@ bool VirtioQueue::init(IOPCIDevice* pciDevice,
      bzero((void*)mAvailRing, availSize + 2);
      bzero((void*)mUsedRing,  usedSize  + 2);
 
@@ -538,7 +547,7 @@ index 3e30ee6..3c072c7 100644
      commonCfg->queue_desc   = (uint64_t)mDescTableMem->getPhysicalAddress();
      commonCfg->queue_driver = (uint64_t)mAvailRingMem->getPhysicalAddress();
      commonCfg->queue_device = (uint64_t)mUsedRingMem->getPhysicalAddress();
-@@ -83,15 +92,23 @@ bool VirtioQueue::init(IOPCIDevice* pciDevice,
+@@ -83,15 +101,23 @@ bool VirtioQueue::init(IOPCIDevice* pciDevice,
      commonCfg->queue_enable = 1;
      OSSynchronizeIO();
 
@@ -564,7 +573,28 @@ index 3e30ee6..3c072c7 100644
      auto release = [](IOBufferMemoryDescriptor*& buf) {
          if (buf) {
              buf->complete();
-@@ -146,8 +163,9 @@ bool VirtioQueue::sendCommand(const void* cmdBuf,  size_t cmdSize,
+@@ -121,6 +147,9 @@ bool VirtioQueue::sendCommand(const void* cmdBuf,  size_t cmdSize,
+ {
+     if (!mReady) return false;
+     if (cmdSize > 4096 || respSize > 4096) return false;
++    lastWait={};
++    const auto base=stampNs();
++    const auto prep=stampNs();
+
+     bcopy(cmdBuf, mCmdBufMem->getBytesNoCopy(), cmdSize);
+
+@@ -139,49 +168,86 @@ bool VirtioQueue::sendCommand(const void* cmdBuf,  size_t cmdSize,
+
+     uint16_t availIdx = mAvailRing->idx;
+     mAvailRing->ring[availIdx % mQueueSize] = 0;
++    const auto desc=stampNs();
+     OSSynchronizeIO();
++    const auto published=stampNs();
+     mAvailRing->idx = availIdx + 1;
++    const auto avail=stampNs();
+     OSSynchronizeIO();
++    const auto synced=stampNs();
+
      notify();
 
      virtq_used_elem usedElem;
@@ -576,23 +606,58 @@ index 3e30ee6..3c072c7 100644
          return false;
      }
 
-@@ -165,10 +183,13 @@ void VirtioQueue::notify()
+     bcopy(mRespBufMem->getBytesNoCopy(), respBuf, respSize);
++    lastWait.clockNs=prep-base;
++    lastWait.prepNs=desc-prep;
++    lastWait.descSyncNs=published-desc;
++    lastWait.availSyncNs=synced-avail;
+     return true;
+ }
+
+ void VirtioQueue::notify()
+ {
+-    if (mNotifyAddr) {
+-        *mNotifyAddr = mQueueIndex;
++    auto *addr=mNotifyAddr;
++    if (addr) {
++        const auto queue=mQueueIndex;
++        const auto start=stampNs();
++        *addr = queue;
++        const auto written=stampNs();
+         OSSynchronizeIO();
++        const auto synced=stampNs();
++        lastWait.notifyNs=written-start;
++        lastWait.notifySyncNs=synced-written;
+     }
+ }
 
  bool VirtioQueue::pollUsed(virtq_used_elem& outElem)
  {
 -    uint32_t elapsed = 0;
 +    const int requested=__atomic_load_n(&spinBudget,__ATOMIC_RELAXED);
-+    lastWait={};
 +    lastWait.budget=(requested==500 || requested==1000 || requested==3000) ? requested : 100;
 +    const uint64_t start=pollClockUs();
      const uint32_t step = 10;  // microseconds
 
 -    while (elapsed < kPollTimeoutMicros) {
+-        OSSynchronizeIO();
+-        uint16_t deviceIdx = mUsedRing->idx;
+-
++    const auto first=stampNs();
++    OSSynchronizeIO();
++    const auto synced=stampNs();
++    uint16_t deviceIdx=mUsedRing->idx;
++    const auto sampled=stampNs();
++    lastWait.pollSyncNs=synced-first;
++    lastWait.firstReadNs=sampled-synced;
++    lastWait.firstHit=(int16_t)(deviceIdx-mLastUsedIdx)>0;
 +    for (;;) {
-         OSSynchronizeIO();
-         uint16_t deviceIdx = mUsedRing->idx;
-
-@@ -180,8 +201,19 @@ bool VirtioQueue::pollUsed(virtq_used_elem& outElem)
+         if ((int16_t)(deviceIdx - mLastUsedIdx) > 0) {
+             const volatile virtq_used_elem* src =
+                 &mUsedRing->ring[mLastUsedIdx % mQueueSize];
+             bcopy((const void*)src, &outElem, sizeof(outElem));
+             mLastUsedIdx++;
++            lastWait.remainingNs=stampNs()-sampled;
              return true;
          }
 
@@ -611,11 +676,13 @@ index 3e30ee6..3c072c7 100644
 +            lastWait.sleptUs+=duration;
 +            if (duration>lastWait.longestUs) lastWait.longestUs=duration;
 +        }
++        OSSynchronizeIO();
++        deviceIdx=mUsedRing->idx;
      }
      return false;
  }
 diff --git a/src/VirtioQueue.hpp b/src/VirtioQueue.hpp
-index 73be686..46ce60a 100644
+index 73be686..bbb22cd 100644
 --- a/src/VirtioQueue.hpp
 +++ b/src/VirtioQueue.hpp
 @@ -25,7 +25,7 @@ public:
@@ -627,16 +694,21 @@ index 73be686..46ce60a 100644
                uint16_t queueIndex);
 
      void free();
-@@ -34,6 +34,8 @@ public:
+@@ -34,6 +34,13 @@ public:
                             void* respBuf, size_t respSize);
 
      bool isReady() const { return mReady; }
-+    struct Wait { uint32_t budget, spins, sleeps, sleptUs, longestUs, spinUs; };
++    struct Wait {
++        uint32_t budget, spins, sleeps, sleptUs, longestUs, spinUs;
++        uint32_t clockNs, prepNs, descSyncNs, availSyncNs, notifyNs, notifySyncNs;
++        uint32_t pollSyncNs, firstReadNs, firstHit, remainingNs;
++    };
++    static_assert(sizeof(Wait)==64, "Timing V3 layout");
 +    Wait lastWait{};
 
  private:
      IOBufferMemoryDescriptor* mDescTableMem{nullptr};
-@@ -53,6 +55,7 @@ private:
+@@ -53,6 +60,7 @@ private:
      volatile uint16_t* mNotifyAddr{nullptr};
 
      bool mReady{false};

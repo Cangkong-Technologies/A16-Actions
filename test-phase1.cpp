@@ -22,10 +22,10 @@ static void nvrm_guard_display_up(const char *) { ++guards; }
 static void bzero(void *p,size_t n) { memset(p,0,n); }
 #endif
 struct IOService {
-    uint64_t trace[120][14]{};
+    uint64_t trace[120][24]{};
     void setProperty(const char *, uint64_t, int=0) {}
     void setProperty(const char *name, void *data, unsigned size) {
-        assert(!strcmp(name,"NMVirtioTimingV2") && size==sizeof(trace));
+        assert(!strcmp(name,"NMVirtioTimingV3") && size==sizeof(trace));
         memcpy(trace,data,size);
     }
 };
@@ -62,8 +62,8 @@ static unsigned transfers=0,flushes=0,last=0;
 static bool fail=false;
 static void (*insideTransfer)()=nullptr;
 struct VirtioGPUDevice {
-    struct Wait { uint32_t budget, spins, sleeps, sleptUs, longestUs, spinUs; };
-    Wait waitSample() const { return {500,12,0,0,0,120}; }
+    struct Wait { uint32_t fields[16]; };
+    Wait waitSample() const { return {{500,12,0,0,0,120,30,250,30,31,500,32,33,40,1,50}}; }
     IOBufferMemoryDescriptor *buf=nullptr;
     void free() { buf=nullptr; }
     bool init(IOPCIDevice *) { return true; }
@@ -157,7 +157,10 @@ int main() {
         auto *r=owner.trace[i%120];
         assert(r[0]==i+1 && r[1]==i+1 && r[2]==i%2);
         assert(r[4]<=r[5] && r[5]<=r[6] && r[6]<=r[7]);
-        assert(uint32_t(r[8])==500 && uint32_t(r[11])==500);
+        for(int k : {8,16}) {
+            assert(uint32_t(r[k])==500 && uint32_t(r[k+5])==500);
+            assert((r[k+5]>>32)==32 && (r[k+6]>>32)==40 && uint32_t(r[k+7])==1);
+        }
     }
     traced.stop();
     puts("PASS: 1440p stride/guards, formats, routing, CPU and DMA overlap, single slot, idle, transfer failure and stop");
