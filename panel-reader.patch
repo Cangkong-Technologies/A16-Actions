@@ -300,18 +300,24 @@
      <key>com.apple.kpi.mach</key><string>8.0</string>
 --- a/NullMoth/kexts/NVRM/accel/nvrm-accel.cpp
 +++ b/NullMoth/kexts/NVRM/accel/nvrm-accel.cpp
-@@ -1559,7 +1559,36 @@
+@@ -1557,9 +1557,45 @@
+ static void nvAccelSurfScanoutSync(IOSurface *s);
+ static bool nvAccelSurfCopyReady(IOSurface *s, unsigned head);
  static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe);
- static bool nvSurfWaitReady(unsigned int id);
+-static bool nvSurfWaitReady(unsigned int id);
++struct NMClock;
++static bool nvSurfWaitReady(unsigned int id, NMClock *meter=nullptr);
  static bool nvAccelHybridImport(IOService *fb, unsigned head, IOSurface *s, NVVidMemory *vram);
 -static bool nvAccelHybridDma(NVDisplayPipe *pipe, IOService *fb, unsigned head, IOSurface *s);
 +// Diagnostic only. Per-call state also covers the CPU fallback path.
 +// Durations are us; no surface identifiers, addresses or image data.
++static SInt64 nmclock_first, nmclock_last, nmclock_ready, nmclock_marks;
 +static SInt64 nmclock_start, nmclock_count, nmclock_phase, nmclock_stage, nmclock_total;
 +static uint64_t nmclock_previous;
 +struct NMClock {
 +    uint64_t start, gap, wait, copy, present;
 +    bool enabled, direct;
++    uint64_t first, last, ready, marks;
 +    static uint64_t us(uint64_t ticks) {
 +        uint64_t ns=0; absolutetime_to_nanoseconds(ticks,&ns);
 +        return ns/1000;
@@ -327,6 +333,10 @@
 +        uint64_t elapsed=us(mach_absolute_time()-start);
 +        uint64_t phase=(field(gap)<<32)|(field(elapsed)<<16)|(direct?1u:0u);
 +        uint64_t stage=(field(wait)<<32)|(field(copy)<<16)|field(present);
++        __atomic_store_n(&nmclock_first,(SInt64)us(first),__ATOMIC_RELAXED);
++        __atomic_store_n(&nmclock_last,(SInt64)us(last),__ATOMIC_RELAXED);
++        __atomic_store_n(&nmclock_ready,(SInt64)us(ready),__ATOMIC_RELAXED);
++        __atomic_store_n(&nmclock_marks,(SInt64)marks,__ATOMIC_RELAXED);
 +        __atomic_store_n(&nmclock_start,(SInt64)us(start),__ATOMIC_RELAXED);
 +        __atomic_store_n(&nmclock_phase,(SInt64)phase,__ATOMIC_RELAXED);
 +        __atomic_store_n(&nmclock_stage,(SInt64)stage,__ATOMIC_RELAXED);
@@ -338,15 +348,15 @@
  static bool nvAccelHybridOwned(IOService *fb, unsigned head, const volatile unsigned int *src, unsigned w, unsigned h, unsigned pitch, bool from10, unsigned dpitch);
  static bool nvSVPend(unsigned id, int op, NVResource *resource);
  static bool nvAccelFlatHeld(NVDisplayPipe *pipe, unsigned head, IOSurface *s);
-@@ -1568,6 +1597,7 @@
+@@ -1568,6 +1604,7 @@
  static void nvAccelIopHome(IOService *fb, unsigned head);
  IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
  {
-+    NMClock meter={mach_absolute_time(),0,0,0,0,false,false};
++    NMClock meter={mach_absolute_time(),0,0,0,0,false,false,0,0,0,0};
      if (!gNvIop) return (IOReturn)0xe00002c7;
      if (!txn) NVIOP_FAIL(kIOReturnBadArgument, "performTransaction(NULL)");
      NVAccel *a = NVAccel::resolve(fAccel);
-@@ -1578,6 +1608,7 @@
+@@ -1578,6 +1615,7 @@
      IOSurface *s  = txn->getPlaneIOSurface(0, 0);
      OSObject  *ro = txn->getPlaneResource(0, 0);
      if (!s && !ro) { OSAddAtomic64(1, &gCntIopEmpty); return kIOReturnSuccess; }
@@ -354,7 +364,7 @@
  
      const volatile unsigned int *src = nullptr; unsigned w = 0, h = 0, pitch = 0; bool fromRes = false, from10 = false;
      unsigned srcFmt = NV_IOP_FMT_BGRA;   // the pixel layout of what is copied (nv_iop_pixel.h)
-@@ -1611,7 +1642,8 @@
+@@ -1611,7 +1649,8 @@
          OSAddAtomic64(1, &gCntIopSrcSurf); OSAddAtomic64(1, &gCntIopOk); OSAddAtomic64(1, &gCntIopOkHead[head]);
          return kIOReturnSuccess;
      } else if (s && (gNmHybrid >= NMH_DMA || (gVioDma && head == 4 && a->hasVirtioPanel())) &&
@@ -364,10 +374,23 @@
          if (head == 4 && a->hasVirtioPanel()) {
              OSAddAtomic64(1,&gCntHyFrames);
              OSAddAtomic64((SInt64)(s->getWidth()*s->getHeight()),&gCntHyWords);
-@@ -1818,6 +1850,11 @@
+@@ -1627,7 +1666,7 @@
+         // stale, one-colour buffer on the panel every other frame: full-screen flicker, 5 of 40 flicker recordings
+         // (1.13-1.14.1), nvaccel_iop_blank about half of every copied frame, never on machines whose frames all flip.
+         // Such a frame now keeps the previous picture on the panel instead.
+-        nvSurfWaitReady(s->getSurfaceID());   // a copied frame is read here, so its GPU work must be done first
++        nvSurfWaitReady(s->getSurfaceID(),&meter);   // a copied frame is read here, so its GPU work must be done first
+         if (!nvAccelSurfCopyReady(s, head)) return kIOReturnSuccess;
+         const unsigned fmt = s->getPixelFormat();
+         from10 = (fmt == NV_IOP_FMT_L10R);   // nv_iop_pixel.h: narrowed to the 8-bit scanout (or swapped into a 30-bit one) while copying
+@@ -1818,6 +1857,15 @@
  NVACCEL_CNT(nmhybrid_dma,          gCntHyDma,          "hybrid: frames the copy engine wrote straight into the panel driver's buffers");
  NVACCEL_CNT(nmhybrid_dma_timeouts, gCntHyDmaTimeout,   "hybrid: copy-engine frames that timed out (buffer quarantined)");
  NVACCEL_CNT(nmflat_held,            gCntFlatHeld,       "frames of one flat colour held back from the flip (nmflatskip)");
++NVACCEL_CNT(nmclock_first, nmclock_first, "WindowServer surface first");
++NVACCEL_CNT(nmclock_last, nmclock_last, "WindowServer surface last");
++NVACCEL_CNT(nmclock_ready, nmclock_ready, "WindowServer surface ready");
++NVACCEL_CNT(nmclock_marks, nmclock_marks, "WindowServer surface marks");
 +NVACCEL_CNT(nmclock_start, nmclock_start, "Panel transaction entry us");
 +NVACCEL_CNT(nmclock_count, nmclock_count, "Panel timing count");
 +NVACCEL_CNT(nmclock_phase, nmclock_phase, "Panel timing phase");
@@ -376,10 +399,83 @@
  NVACCEL_CNT(nmvio_swap, gVio_swap, "VirtIO swap cumulative us");
  NVACCEL_CNT(nmvio_ce, gVio_ce, "VirtIO ce cumulative us");
  NVACCEL_CNT(nmvio_present, gVio_present, "VirtIO present cumulative us");
-@@ -2012,6 +2049,11 @@
+@@ -1871,6 +1919,26 @@
+     if (!gSurfPendLock) { IOLock *l = IOLockAlloc(); if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gSurfPendLock)) IOLockFree(l); }
+     return gSurfPendLock;
+ }
++// Access only under gSurfPendLock. Tag the active write batch, not the
++// IOSurface alone. Retain completed samples across pending slot reuse.
++// Export only timings for a display transaction that observed the pending batch.
++struct NMWrite {
++    uint64_t first,last,ready,tag;
++    unsigned count;
++};
++static NMWrite nmLive[32],nmDone[64];
++static uint64_t nmTag;
++static void nmBegin(unsigned slot,bool append,uint64_t t) {
++    NMWrite &w=nmLive[slot];
++    if(!append) { w.first=t; w.ready=0; w.tag=++nmTag; w.count=0; }
++    w.last=t;
++    ++w.count;
++}
++static void nmEnd(unsigned slot,uint64_t t) {
++    NMWrite &w=nmLive[slot];
++    w.ready=t;
++    nmDone[w.tag%64]=w;
++}
+ static void nvSurfMark(unsigned int id, bool pending)
+ {
+     IOLock *l = nvSurfLock();
+@@ -1884,16 +1952,19 @@
+     }
+     if (pending) {
+         if (slot == 32) slot = oldest;   // 32 surfaces in flight at once is not a compositor; the oldest mark goes
++        nmBegin(slot,gSurfPend[slot].id==id,mach_absolute_time());
+         gSurfPend[slot].id = id; gSurfPend[slot].seq = ++gSurfPendSeq;
+     } else if (slot < 32 && gSurfPend[slot].id == id) {
++        nmEnd(slot,mach_absolute_time());
+         gSurfPend[slot].id = 0;
+         IOLockWakeup(l, gSurfPend, false);
+     }
+     IOLockUnlock(l);
+     OSAddAtomic64(1, &gCntSurfMarks);
+ }
+-static bool nvSurfWaitReady(unsigned int id)
+-{
++static bool nvSurfWaitReady(unsigned int id, NMClock *meter)
++{
++    uint64_t tag=0; bool mixed=false;
+     IOLock *l = gSurfPendLock;
+     if (!l || !id || !gSurfGpuOn) return true;   // switched off: marks left from before never hold a swap
+     uint64_t start = mach_absolute_time(), deadline = 0;
+@@ -1905,8 +1976,19 @@
+         while (i < 32 && gSurfPend[i].id != id) i++;
+         if (i == 32) break;
+         if (mach_absolute_time() >= deadline) { gSurfPend[i].id = 0; ready = false; break; }
++        if (meter && meter->enabled) {
++            if (tag && tag!=nmLive[i].tag) mixed=true;
++            tag=nmLive[i].tag;
++        }
+         waited = true;
+         IOLockSleepDeadline(l, gSurfPend, deadline, THREAD_UNINT);
++    }
++    if (meter && meter->enabled && ready && tag && !mixed) {
++        const NMWrite &w=nmDone[tag%64];
++        if (w.tag==tag && w.ready>=w.last && w.last>=w.first) {
++            meter->first=w.first; meter->last=w.last;
++            meter->ready=w.ready; meter->marks=w.count;
++        }
+     }
+     IOLockUnlock(l);
+     if (waited) {
+@@ -2012,6 +2094,15 @@
      sysctl_register_oid(&sysctl__debug_nmflat_held);
      sysctl_register_oid(&sysctl__debug_nmhybrid_p2p); sysctl_register_oid(&sysctl__debug_nmhybrid_owned); sysctl_register_oid(&sysctl__debug_nmhybrid_dma); sysctl_register_oid(&sysctl__debug_nmhybrid_dma_timeouts);
      sysctl_register_oid(&sysctl__debug_nmhybrid);
++    sysctl_register_oid(&sysctl__debug_nmclock_first);
++    sysctl_register_oid(&sysctl__debug_nmclock_last);
++    sysctl_register_oid(&sysctl__debug_nmclock_ready);
++    sysctl_register_oid(&sysctl__debug_nmclock_marks);
 +    sysctl_register_oid(&sysctl__debug_nmclock_start);
 +    sysctl_register_oid(&sysctl__debug_nmclock_count);
 +    sysctl_register_oid(&sysctl__debug_nmclock_phase);
@@ -388,7 +484,7 @@
      sysctl_register_oid(&sysctl__debug_nmvio_swap);
      sysctl_register_oid(&sysctl__debug_nmvio_ce);
      sysctl_register_oid(&sysctl__debug_nmvio_present);
-@@ -2902,12 +2944,16 @@
+@@ -2902,12 +2993,16 @@
  // given back by this function itself (nvFamLock / nvFamUnlock), so no lock-owner bookkeeping is needed, as there is for a
  // page-off that the family calls with the lock already held.
  struct NVHyDmaCtx {
@@ -400,13 +496,13 @@
      NVHyDmaCtx *x = (NVHyDmaCtx *)c;
 -    return !nvSurfWaitReady(x->id) && x->fb->getProperty(NMV_PROPERTY) ? -1 : 0;
 +    uint64_t t=mach_absolute_time();
-+    bool ready=nvSurfWaitReady(x->id);
++    bool ready=nvSurfWaitReady(x->id,x->meter);
 +    x->meter->wait=NMClock::us(mach_absolute_time()-t);
 +    return !ready && x->fb->getProperty(NMV_PROPERTY) ? -1 : 0;
  }
  static int hyDmaLockLookup(void *c)
  {
-@@ -2949,6 +2995,7 @@
+@@ -2949,6 +3044,7 @@
  }
  static int hyDmaCopy(void *c, int idx)
  {
@@ -414,7 +510,7 @@
      NVHyDmaCtx *x = (NVHyDmaCtx *)c; (void)idx;
      struct NVRMSurfPageoff p; nvSVZero(&p, sizeof p);
      p.version = NVRM_SS_RM_VERSION; p.status = NVRM_SS_OFF; p.kapiDevice = x->h.kapiDevice; p.kapiMemory = x->vm->fRmHandle;
-@@ -2957,15 +3004,19 @@
+@@ -2957,15 +3053,19 @@
      const OSSymbol *sym = OSSymbol::withCStringNoCopy(NVRM_SS_FN_PAGEOFF);
      if (nvrm && sym) nvrm->callPlatformFunction(sym, false, &p, nullptr, nullptr, nullptr);
      if (sym) sym->release();
@@ -435,7 +531,7 @@
  }
  static void hyDmaAbort(void *c, int idx)
  {
-@@ -2977,12 +3028,12 @@
+@@ -2977,12 +3077,12 @@
      NVHyDmaCtx *x = (NVHyDmaCtx *)c;
      x->q.op = NMH_OP_QUARANTINE; x->q.slot = idx; x->fb->callPlatformFunction(x->sym, false, &x->q, nullptr, nullptr, nullptr);
  }
