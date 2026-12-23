@@ -1,3 +1,57 @@
+--- a/VirtioGPU/src/VirtioQueue.cpp
++++ b/VirtioGPU/src/VirtioQueue.cpp
+@@ -30,6 +30,7 @@
+ #define VQUEUE_LOG(fmt, ...) IOLog("[VirtioQueue:%d] " fmt "\n", mQueueIndex, ##__VA_ARGS__)
+ 
+ static const uint32_t kPollTimeoutMicros = 1000000;
++static const uint32_t kRecoveryDeadlineMicros = 6000000;
+ 
+ VirtioQueue::VirtioQueue()  {}
+ VirtioQueue::~VirtioQueue() { free(); }
+@@ -215,6 +216,7 @@
+     const uint64_t start=pollClockUs();
+     const uint32_t step = 10;  // microseconds
+ 
++    bool recovering=false;
+     const auto first=stampNs();
+     OSSynchronizeIO();
+     const auto synced=stampNs();
+@@ -225,16 +227,34 @@
+     lastWait.firstHit=(int16_t)(deviceIdx-mLastUsedIdx)>0;
+     for (;;) {
+         if ((int16_t)(deviceIdx - mLastUsedIdx) > 0) {
++            // Exactly one descriptor chain can be in flight, including on wrap.
++            if ((uint16_t)(deviceIdx-mLastUsedIdx)!=1) return false;
++            OSSynchronizeIO();
+             const volatile virtq_used_elem* src =
+                 &mUsedRing->ring[mLastUsedIdx % mQueueSize];
+             bcopy((const void*)src, &outElem, sizeof(outElem));
++            if (recovering) VQUEUE_LOG("late completion idx=%u after %llu us",
++                (unsigned)mLastUsedIdx,(unsigned long long)(pollClockUs()-start));
+             mLastUsedIdx++;
+             lastWait.remainingNs=stampNs()-sampled;
+             return true;
+         }
+ 
+         const auto now=pollClockUs();
+-        if (now-start >= kPollTimeoutMicros) break;
++        // A stalled VMM still owns the chain. Never post another entry or
++        // reuse its DMA pages. Re-ring once without advancing avail.idx.
++        if (now-start >= kRecoveryDeadlineMicros) {
++            OSSynchronizeIO();
++            deviceIdx=mUsedRing->idx;
++            if (deviceIdx==mLastUsedIdx) break;
++            if ((uint16_t)(deviceIdx-mLastUsedIdx)!=1) return false;
++            continue;
++        }
++        if (!recovering && now-start >= kPollTimeoutMicros) {
++            recovering=true;
++            VQUEUE_LOG("delayed idx=%u; retaining outstanding chain", (unsigned)mLastUsedIdx);
++            notify();
++        }
+         if (!lastWait.sleeps && now-start < lastWait.budget) {
+             IODelay(step);
+             ++lastWait.spins;
 --- a/VirtioGPU/src/NMScanout.hpp
 +++ b/VirtioGPU/src/NMScanout.hpp
 @@ -4,6 +4,7 @@
@@ -8,25 +62,26 @@
  #endif
  
  class NMScanout {
-@@ -50,6 +51,25 @@
+@@ -50,6 +51,26 @@
  #endif
      }
      IOService *owner = nullptr;
 +#ifndef NMV_HOST_TEST
 +    IOBufferMemoryDescriptor *mirror=nullptr;
++    IOLock *eventLock=nullptr;
 +    uint64_t serial=0;
 +public:
-+    bool subscribe(IOBufferMemoryDescriptor *m) {
-+        if(!lock)return false;
++    bool subscribe(IOBufferMemoryDescriptor *m,IOLock *event) {
++        if(!lock || !event)return false;
 +        IOLockLock(lock);
 +        bool ok=work && !failed && !mirror && bytes==NM_BYTES;
-+        if(ok)mirror=m;
++        if(ok){ mirror=m;eventLock=event; }
 +        IOLockUnlock(lock);
 +        return ok;
 +    }
 +    void unsubscribe(IOBufferMemoryDescriptor *m) {
 +        IOLockLock(lock);
-+        if(mirror==m)mirror=nullptr;
++        if(mirror==m){mirror=nullptr;eventLock=nullptr;}
 +        IOLockUnlock(lock);
 +    }
 +private:
@@ -34,7 +89,7 @@
  
      static IOBufferMemoryDescriptor *alloc(unsigned size) {
          auto *m = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-@@ -89,12 +109,23 @@
+@@ -89,12 +110,32 @@
          // Only this serialized worker advances writeSlot. Never reuse the
          // device's half until its TRANSFER has completed.
          const bool overlap=seq && s->slots==2;
@@ -50,8 +105,17 @@
          }
 +#ifndef NMV_HOST_TEST
 +        if(dest){
-+            nm_send(static_cast<NMRing *>(dest->getBytesNoCopy()),
-+                    static_cast<char *>(s->backing->getBytesNoCopy())+offset,++s->serial);
++            auto *ring=static_cast<NMRing *>(dest->getBytesNoCopy());
++            nm_send(ring,static_cast<char *>(s->backing->getBytesNoCopy())+offset,++s->serial);
++            // Pair the wake with the reader's locked sequence check.
++            // Serialise against unsubscribe, even for overlapped transfers.
++            if(overlap)IOLockLock(s->lock);
++            if(s->mirror==dest && s->eventLock){
++                IOLockLock(s->eventLock);
++                IOLockWakeup(s->eventLock,ring,false);
++                IOLockUnlock(s->eventLock);
++            }
++            if(overlap)IOLockUnlock(s->lock);
 +            dest->release();
 +        }
 +#endif
