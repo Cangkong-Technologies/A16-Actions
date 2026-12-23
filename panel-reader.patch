@@ -124,15 +124,40 @@
          if (overlap) {
 --- a/NullMoth/kexts/NMGopFB/gopfb.cpp
 +++ b/NullMoth/kexts/NMGopFB/gopfb.cpp
-@@ -41,6 +41,7 @@
+@@ -41,6 +41,24 @@
  #include "../NVRM/nvrm_off.h"
  #include "nm_virtio_frame.h"
  #include "NMScanout.hpp"
 +#include "NMPanelReader.hpp"
++#include <sys/sysctl.h>
++#include <mach/mach_time.h>
++// Absolute timestamps share the same monotonic clock as the accelerator.
++static SInt64 vblStamp, vblSeq, vblStats;
++static int vblClaim;
++SYSCTL_QUAD(_debug, OID_AUTO, nmclock_vbl, CTLFLAG_RD|CTLFLAG_LOCKED, &vblStamp, "VBL callback entry us");
++SYSCTL_QUAD(_debug, OID_AUTO, nmclock_seq, CTLFLAG_RD|CTLFLAG_LOCKED, &vblSeq, "VBL sample sequence");
++SYSCTL_QUAD(_debug, OID_AUTO, nmclock_cost, CTLFLAG_RD|CTLFLAG_LOCKED, &vblStats, "VBL lateness, tick and callback us");
++static uint64_t clockMicro(uint64_t ticks) {
++    uint64_t ns=0;
++    absolutetime_to_nanoseconds(ticks,&ns);
++    return ns/1000;
++}
++static uint64_t clockField(uint64_t ticks) {
++    const uint64_t us=clockMicro(ticks);
++    return us>65535 ? 65535 : us;
++}
  #endif
  
  #define GFBLOG(fmt, ...) IOLog("NMGopFB: " fmt "\n", ##__VA_ARGS__)
-@@ -83,8 +84,8 @@
+@@ -72,6 +90,7 @@
+     IOMemoryMap *fSurfMap = nullptr;   // write-combined CPU view of the firmware framebuffer (NVIDIA frames land here)
+ #ifdef NM_VIRTIO
+     NMScanout fOutput;
++    bool ownsClock=false;
+     IOPCIDevice *fTransport = nullptr;
+ #endif
+     struct Irq { IOFBInterruptProc proc = nullptr; OSObject *target = nullptr; void *ref = nullptr; };
+@@ -83,29 +102,58 @@
      uint32_t fWidth = 0, fHeight = 0, fRowBytes = 0;
      int fHyLevel = 0;
      // The firmware does not tell the panel's refresh rate and this driver does not read the display engine, so the
@@ -143,7 +168,30 @@
  
      static void vblFire(thread_call_param_t p0, thread_call_param_t) {
          NMGopFB *me = (NMGopFB *)p0;
-@@ -101,11 +102,26 @@
+         if (me->fStopping) return;
+ #ifdef NM_VIRTIO
++        const uint64_t fired=mach_absolute_time();
+         me->fOutput.tick();
++        const uint64_t begin=mach_absolute_time();
++        const bool hooked=me->fVbl.proc!=nullptr;
+ #endif
+         if (me->fVbl.proc) me->fVbl.proc(me->fVbl.target, me->fVbl.ref);
+         uint64_t period; nanoseconds_to_absolutetime(kFrameNs, &period);
+         uint64_t now = mach_absolute_time();
++#ifdef NM_VIRTIO
++        if(me->ownsClock){
++            const uint64_t late=fired>me->fVblNext ? fired-me->fVblNext : 0;
++            const uint64_t stats=(uint64_t(hooked)<<48)|(clockField(late)<<32)|
++                (clockField(begin-fired)<<16)|clockField(now-begin);
++            __atomic_add_fetch(&vblSeq,1,__ATOMIC_SEQ_CST);
++            __atomic_store_n(&vblStamp,(SInt64)clockMicro(begin),__ATOMIC_RELAXED);
++            __atomic_store_n(&vblStats,(SInt64)stats,__ATOMIC_RELAXED);
++            __atomic_add_fetch(&vblSeq,1,__ATOMIC_SEQ_CST);
++        }
++#endif
+         me->fVblNext = (me->fVblNext && me->fVblNext + period > now) ? me->fVblNext + period : now + period;
+         thread_call_enter_delayed(me->fVblTimer, me->fVblNext);
+     }
      void armVbl() {
          if (!fVblTimer) fVblTimer = thread_call_allocate(vblFire, this);
          if (fVblTimer) { uint64_t d; clock_interval_to_deadline((uint32_t)(kFrameNs / 1000), kMicrosecondScale, &d); fVblNext = d; thread_call_enter_delayed(fVblTimer, d); }
@@ -171,7 +219,7 @@
      IOService *probe(IOService *provider, SInt32 *score) override;
      bool start(IOService *provider) override;
      void stop(IOService *provider) override;
-@@ -139,7 +155,7 @@
+@@ -139,7 +187,7 @@
          d.horizontalSyncConfig = 1;
          d.verticalSyncConfig = small ? 1 : 0;
          d.pixelClock = d.minPixelClock = d.maxPixelClock =
@@ -180,7 +228,7 @@
          info->flags = kIODetailedTimingValid;
  #endif
          return kIOReturnSuccess;
-@@ -347,13 +363,13 @@
+@@ -347,13 +395,13 @@
      }
      fPhys = fOutput.address();
      setProperty(NMV_PROPERTY, kOSBooleanTrue);
@@ -197,7 +245,36 @@
      setProperty("NVRMTiming", (void *)words, sizeof words);
  #else
      pci->setMemoryEnable(true);
-@@ -409,7 +425,12 @@
+@@ -380,6 +428,14 @@
+     GFBLOG("hybrid: provider NMGopFB %ux%u pitch %u level %d (CPU-mapped scanout, no VRAM)", fWidth, fHeight, fRowBytes, fHyLevel);
+     setProperty("NMGopFBHybridLevel", (unsigned long long)fHyLevel, 32);
+     setProperty("built-in", kOSBooleanTrue);
++#ifdef NM_VIRTIO
++    if(!__atomic_exchange_n(&vblClaim,1,__ATOMIC_ACQ_REL)){
++        sysctl_register_oid(&sysctl__debug_nmclock_vbl);
++        sysctl_register_oid(&sysctl__debug_nmclock_cost);
++        sysctl_register_oid(&sysctl__debug_nmclock_seq);
++        ownsClock=true;
++    }
++#endif
+     armVbl();
+     registerPowerDriver(this, kPowerStates, 2);
+     GFBLOG("built-in panel published (%ux%u)", fWidth, fHeight);
+@@ -391,6 +447,13 @@
+     fStopping = true;
+     if (fVblTimer) { thread_call_cancel(fVblTimer); while (!thread_call_free(fVblTimer)) { thread_call_cancel(fVblTimer); IOSleep(5); } fVblTimer = nullptr; }
+ #ifdef NM_VIRTIO
++    if(ownsClock){
++        sysctl_unregister_oid(&sysctl__debug_nmclock_seq);
++        sysctl_unregister_oid(&sysctl__debug_nmclock_cost);
++        sysctl_unregister_oid(&sysctl__debug_nmclock_vbl);
++        ownsClock=false;
++        __atomic_store_n(&vblClaim,0,__ATOMIC_RELEASE);
++    }
+     fOutput.stop();
+     OSSafeReleaseNULL(fTransport);
+ #endif
+@@ -409,7 +472,12 @@
      if (mode != 1 || !info) return kIOReturnBadArgument;
      bzero(info, sizeof(*info));
      info->maxDepthIndex = 0; info->nominalWidth = fWidth; info->nominalHeight = fHeight;
@@ -223,14 +300,14 @@
      <key>com.apple.kpi.mach</key><string>8.0</string>
 --- a/NullMoth/kexts/NVRM/accel/nvrm-accel.cpp
 +++ b/NullMoth/kexts/NVRM/accel/nvrm-accel.cpp
-@@ -1559,7 +1559,35 @@
+@@ -1559,7 +1559,36 @@
  static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe);
  static bool nvSurfWaitReady(unsigned int id);
  static bool nvAccelHybridImport(IOService *fb, unsigned head, IOSurface *s, NVVidMemory *vram);
 -static bool nvAccelHybridDma(NVDisplayPipe *pipe, IOService *fb, unsigned head, IOSurface *s);
 +// Diagnostic only. Per-call state also covers the CPU fallback path.
 +// Durations are us; no surface identifiers, addresses or image data.
-+static SInt64 nmclock_count, nmclock_phase, nmclock_stage, nmclock_total;
++static SInt64 nmclock_start, nmclock_count, nmclock_phase, nmclock_stage, nmclock_total;
 +static uint64_t nmclock_previous;
 +struct NMClock {
 +    uint64_t start, gap, wait, copy, present;
@@ -250,6 +327,7 @@
 +        uint64_t elapsed=us(mach_absolute_time()-start);
 +        uint64_t phase=(field(gap)<<32)|(field(elapsed)<<16)|(direct?1u:0u);
 +        uint64_t stage=(field(wait)<<32)|(field(copy)<<16)|field(present);
++        __atomic_store_n(&nmclock_start,(SInt64)us(start),__ATOMIC_RELAXED);
 +        __atomic_store_n(&nmclock_phase,(SInt64)phase,__ATOMIC_RELAXED);
 +        __atomic_store_n(&nmclock_stage,(SInt64)stage,__ATOMIC_RELAXED);
 +        OSAddAtomic64((SInt64)elapsed,&nmclock_total);
@@ -260,7 +338,7 @@
  static bool nvAccelHybridOwned(IOService *fb, unsigned head, const volatile unsigned int *src, unsigned w, unsigned h, unsigned pitch, bool from10, unsigned dpitch);
  static bool nvSVPend(unsigned id, int op, NVResource *resource);
  static bool nvAccelFlatHeld(NVDisplayPipe *pipe, unsigned head, IOSurface *s);
-@@ -1568,6 +1596,7 @@
+@@ -1568,6 +1597,7 @@
  static void nvAccelIopHome(IOService *fb, unsigned head);
  IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
  {
@@ -268,7 +346,7 @@
      if (!gNvIop) return (IOReturn)0xe00002c7;
      if (!txn) NVIOP_FAIL(kIOReturnBadArgument, "performTransaction(NULL)");
      NVAccel *a = NVAccel::resolve(fAccel);
-@@ -1578,6 +1607,7 @@
+@@ -1578,6 +1608,7 @@
      IOSurface *s  = txn->getPlaneIOSurface(0, 0);
      OSObject  *ro = txn->getPlaneResource(0, 0);
      if (!s && !ro) { OSAddAtomic64(1, &gCntIopEmpty); return kIOReturnSuccess; }
@@ -276,7 +354,7 @@
  
      const volatile unsigned int *src = nullptr; unsigned w = 0, h = 0, pitch = 0; bool fromRes = false, from10 = false;
      unsigned srcFmt = NV_IOP_FMT_BGRA;   // the pixel layout of what is copied (nv_iop_pixel.h)
-@@ -1611,7 +1641,8 @@
+@@ -1611,7 +1642,8 @@
          OSAddAtomic64(1, &gCntIopSrcSurf); OSAddAtomic64(1, &gCntIopOk); OSAddAtomic64(1, &gCntIopOkHead[head]);
          return kIOReturnSuccess;
      } else if (s && (gNmHybrid >= NMH_DMA || (gVioDma && head == 4 && a->hasVirtioPanel())) &&
@@ -286,10 +364,11 @@
          if (head == 4 && a->hasVirtioPanel()) {
              OSAddAtomic64(1,&gCntHyFrames);
              OSAddAtomic64((SInt64)(s->getWidth()*s->getHeight()),&gCntHyWords);
-@@ -1818,6 +1849,10 @@
+@@ -1818,6 +1850,11 @@
  NVACCEL_CNT(nmhybrid_dma,          gCntHyDma,          "hybrid: frames the copy engine wrote straight into the panel driver's buffers");
  NVACCEL_CNT(nmhybrid_dma_timeouts, gCntHyDmaTimeout,   "hybrid: copy-engine frames that timed out (buffer quarantined)");
  NVACCEL_CNT(nmflat_held,            gCntFlatHeld,       "frames of one flat colour held back from the flip (nmflatskip)");
++NVACCEL_CNT(nmclock_start, nmclock_start, "Panel transaction entry us");
 +NVACCEL_CNT(nmclock_count, nmclock_count, "Panel timing count");
 +NVACCEL_CNT(nmclock_phase, nmclock_phase, "Panel timing phase");
 +NVACCEL_CNT(nmclock_stage, nmclock_stage, "Panel timing stage");
@@ -297,10 +376,11 @@
  NVACCEL_CNT(nmvio_swap, gVio_swap, "VirtIO swap cumulative us");
  NVACCEL_CNT(nmvio_ce, gVio_ce, "VirtIO ce cumulative us");
  NVACCEL_CNT(nmvio_present, gVio_present, "VirtIO present cumulative us");
-@@ -2012,6 +2047,10 @@
+@@ -2012,6 +2049,11 @@
      sysctl_register_oid(&sysctl__debug_nmflat_held);
      sysctl_register_oid(&sysctl__debug_nmhybrid_p2p); sysctl_register_oid(&sysctl__debug_nmhybrid_owned); sysctl_register_oid(&sysctl__debug_nmhybrid_dma); sysctl_register_oid(&sysctl__debug_nmhybrid_dma_timeouts);
      sysctl_register_oid(&sysctl__debug_nmhybrid);
++    sysctl_register_oid(&sysctl__debug_nmclock_start);
 +    sysctl_register_oid(&sysctl__debug_nmclock_count);
 +    sysctl_register_oid(&sysctl__debug_nmclock_phase);
 +    sysctl_register_oid(&sysctl__debug_nmclock_stage);
@@ -308,7 +388,7 @@
      sysctl_register_oid(&sysctl__debug_nmvio_swap);
      sysctl_register_oid(&sysctl__debug_nmvio_ce);
      sysctl_register_oid(&sysctl__debug_nmvio_present);
-@@ -2902,12 +2941,16 @@
+@@ -2902,12 +2944,16 @@
  // given back by this function itself (nvFamLock / nvFamUnlock), so no lock-owner bookkeeping is needed, as there is for a
  // page-off that the family calls with the lock already held.
  struct NVHyDmaCtx {
@@ -326,7 +406,7 @@
  }
  static int hyDmaLockLookup(void *c)
  {
-@@ -2949,6 +2992,7 @@
+@@ -2949,6 +2995,7 @@
  }
  static int hyDmaCopy(void *c, int idx)
  {
@@ -334,7 +414,7 @@
      NVHyDmaCtx *x = (NVHyDmaCtx *)c; (void)idx;
      struct NVRMSurfPageoff p; nvSVZero(&p, sizeof p);
      p.version = NVRM_SS_RM_VERSION; p.status = NVRM_SS_OFF; p.kapiDevice = x->h.kapiDevice; p.kapiMemory = x->vm->fRmHandle;
-@@ -2957,15 +3001,19 @@
+@@ -2957,15 +3004,19 @@
      const OSSymbol *sym = OSSymbol::withCStringNoCopy(NVRM_SS_FN_PAGEOFF);
      if (nvrm && sym) nvrm->callPlatformFunction(sym, false, &p, nullptr, nullptr, nullptr);
      if (sym) sym->release();
@@ -355,7 +435,7 @@
  }
  static void hyDmaAbort(void *c, int idx)
  {
-@@ -2977,12 +3025,12 @@
+@@ -2977,12 +3028,12 @@
      NVHyDmaCtx *x = (NVHyDmaCtx *)c;
      x->q.op = NMH_OP_QUARANTINE; x->q.slot = idx; x->fb->callPlatformFunction(x->sym, false, &x->q, nullptr, nullptr, nullptr);
  }
