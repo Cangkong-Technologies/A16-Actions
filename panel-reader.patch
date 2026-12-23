@@ -75,7 +75,7 @@
 +#ifdef NM_VIRTIO
 +    using IOFramebuffer::newUserClient;
 +    IOReturn newUserClient(task_t task,void *sid,UInt32 type,OSDictionary *props,IOUserClient **ret) override {
-+        if(type!=0x4e4d5231)return IOFramebuffer::newUserClient(task,sid,type,props,ret);
++        if(type!=0x4e4d5231)return IOFramebuffer::newUserClient(task,sid,type,ret);
 +        if(kauth_getuid()!=0 || fStopping || fWidth!=2560 || fHeight!=1440)return kIOReturnNotPermitted;
 +        NMPanelReader *c=OSTypeAlloc(NMPanelReader);
 +        if(!c)return kIOReturnNoMemory;
