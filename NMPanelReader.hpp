@@ -28,12 +28,20 @@ public:
     // drops privileges after mapping. This method returns no pixel data.
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
                             IOExternalMethodDispatch *, OSObject *, void *) override {
-        if(selector!=0 || !args || args->scalarInputCount!=2 || !args->scalarInput ||
+        if(selector>2 || !args || args->scalarInputCount!=2 || !args->scalarInput ||
            args->scalarOutputCount || args->structureInputSize || args->structureOutputSize ||
            !event || !memory) return kIOReturnBadArgument;
         const uint64_t seen=args->scalarInput[0], us=args->scalarInput[1];
-        if(!us || us>25000)return kIOReturnBadArgument;
+
         auto *r=static_cast<NMRing *>(memory->getBytesNoCopy());
+        if(selector){
+            if(us>=4)return kIOReturnBadArgument;
+            IOLockLock(event);
+            bool ok=!closing && nm_pin(r,seen,(unsigned)us,selector==1);
+            IOLockUnlock(event);
+            return ok ? kIOReturnSuccess : kIOReturnBusy;
+        }
+        if(!us || us>25000)return kIOReturnBadArgument;
         uint64_t deadline;
         clock_interval_to_deadline((uint32_t)us,kMicrosecondScale,&deadline);
         IOLockLock(event);

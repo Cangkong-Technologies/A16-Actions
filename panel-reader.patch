@@ -132,7 +132,24 @@
  #endif
  
  #define GFBLOG(fmt, ...) IOLog("NMGopFB: " fmt "\n", ##__VA_ARGS__)
-@@ -106,6 +107,21 @@
+@@ -83,8 +84,8 @@
+     uint32_t fWidth = 0, fHeight = 0, fRowBytes = 0;
+     int fHyLevel = 0;
+     // The firmware does not tell the panel's refresh rate and this driver does not read the display engine, so the
+-    // pacing timer runs at 60 Hz, as NVRMFB's fallback does.
+-    static constexpr uint64_t kFrameNs = 16666667ull;
++    // Experimental fixed 90 Hz scanout.
++    static constexpr uint64_t kFrameNs = 11111111ull;
+ 
+     static void vblFire(thread_call_param_t p0, thread_call_param_t) {
+         NMGopFB *me = (NMGopFB *)p0;
+@@ -101,11 +102,26 @@
+     void armVbl() {
+         if (!fVblTimer) fVblTimer = thread_call_allocate(vblFire, this);
+         if (fVblTimer) { uint64_t d; clock_interval_to_deadline((uint32_t)(kFrameNs / 1000), kMicrosecondScale, &d); fVblNext = d; thread_call_enter_delayed(fVblTimer, d); }
+-        GFBLOG("vbl timer %s", fVblTimer ? "armed (60 Hz)" : "ALLOCATE FAILED");
++        GFBLOG("vbl timer %s", fVblTimer ? "armed (90 Hz)" : "ALLOCATE FAILED");
+     }
      bool adoptFirmwareFramebuffer(IOPCIDevice *pci);
  
  public:
@@ -154,6 +171,46 @@
      IOService *probe(IOService *provider, SInt32 *score) override;
      bool start(IOService *provider) override;
      void stop(IOService *provider) override;
+@@ -139,7 +155,7 @@
+         d.horizontalSyncConfig = 1;
+         d.verticalSyncConfig = small ? 1 : 0;
+         d.pixelClock = d.minPixelClock = d.maxPixelClock =
+-            (fWidth+d.horizontalBlanking)*(fHeight+d.verticalBlanking)*60ull;
++            (fWidth+d.horizontalBlanking)*(fHeight+d.verticalBlanking)*90ull;
+         info->flags = kIODetailedTimingValid;
+ #endif
+         return kIOReturnSuccess;
+@@ -347,13 +363,13 @@
+     }
+     fPhys = fOutput.address();
+     setProperty(NMV_PROPERTY, kOSBooleanTrue);
+-    // Synthetic fixed 60 Hz raster. The K5 link and scaler replies consume
++    // Synthetic fixed 90 Hz raster. The K5 link and scaler replies consume
+     // these thirteen words, including millihertz and explicit sync polarity.
+     const UInt32 ht = small ? 2200 : 2720, vt = small ? 1125 : 1481;
+-    const UInt32 words[13] = {0x4b350001u, ht * vt * 60u, fWidth,
++    const UInt32 words[13] = {0x4b350001u, ht * vt * 90u, fWidth,
+         fWidth + (small ? 88u : 48u), fWidth + (small ? 132u : 80u), ht,
+         fHeight, fHeight + (small ? 4u : 3u), fHeight + (small ? 9u : 8u), vt,
+-        60000u, 1u, small ? 1u : 0u};
++        90000u, 1u, small ? 1u : 0u};
+     setProperty("NVRMTiming", (void *)words, sizeof words);
+ #else
+     pci->setMemoryEnable(true);
+@@ -409,7 +425,12 @@
+     if (mode != 1 || !info) return kIOReturnBadArgument;
+     bzero(info, sizeof(*info));
+     info->maxDepthIndex = 0; info->nominalWidth = fWidth; info->nominalHeight = fHeight;
+-    info->refreshRate = 60 << 16; info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
++#ifdef NM_VIRTIO
++    info->refreshRate = 90 << 16;
++#else
++    info->refreshRate = 60 << 16;
++#endif
++    info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
+     return kIOReturnSuccess;
+ }
+ 
 --- a/NullMoth/kexts/NMGopFB/Info.plist
 +++ b/NullMoth/kexts/NMGopFB/Info.plist
 @@ -22,6 +22,7 @@
