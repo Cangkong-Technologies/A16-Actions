@@ -124,7 +124,7 @@
          if (overlap) {
 --- a/NullMoth/kexts/NMGopFB/gopfb.cpp
 +++ b/NullMoth/kexts/NMGopFB/gopfb.cpp
-@@ -41,6 +41,24 @@
+@@ -41,6 +41,28 @@
  #include "../NVRM/nvrm_off.h"
  #include "nm_virtio_frame.h"
  #include "NMScanout.hpp"
@@ -134,6 +134,10 @@
 +// Absolute timestamps share the same monotonic clock as the accelerator.
 +static SInt64 vblStamp, vblSeq, vblStats;
 +static int vblClaim;
++static int vblLeadUs;
++static SInt64 vblNominal;
++SYSCTL_INT(_debug, OID_AUTO, nmclock_lead_us, CTLFLAG_RW|CTLFLAG_LOCKED, &vblLeadUs, 0, "VBL advance in us: 0, 600 or 1200; other values select zero");
++SYSCTL_QUAD(_debug, OID_AUTO, nmclock_nominal, CTLFLAG_RD|CTLFLAG_LOCKED, &vblNominal, "Nominal 90 Hz deadline us");
 +SYSCTL_QUAD(_debug, OID_AUTO, nmclock_vbl, CTLFLAG_RD|CTLFLAG_LOCKED, &vblStamp, "VBL callback entry us");
 +SYSCTL_QUAD(_debug, OID_AUTO, nmclock_seq, CTLFLAG_RD|CTLFLAG_LOCKED, &vblSeq, "VBL sample sequence");
 +SYSCTL_QUAD(_debug, OID_AUTO, nmclock_cost, CTLFLAG_RD|CTLFLAG_LOCKED, &vblStats, "VBL lateness, tick and callback us");
@@ -149,7 +153,7 @@
  #endif
  
  #define GFBLOG(fmt, ...) IOLog("NMGopFB: " fmt "\n", ##__VA_ARGS__)
-@@ -72,6 +90,7 @@
+@@ -72,6 +94,7 @@
      IOMemoryMap *fSurfMap = nullptr;   // write-combined CPU view of the firmware framebuffer (NVIDIA frames land here)
  #ifdef NM_VIRTIO
      NMScanout fOutput;
@@ -157,7 +161,7 @@
      IOPCIDevice *fTransport = nullptr;
  #endif
      struct Irq { IOFBInterruptProc proc = nullptr; OSObject *target = nullptr; void *ref = nullptr; };
-@@ -83,29 +102,58 @@
+@@ -83,29 +106,74 @@
      uint32_t fWidth = 0, fHeight = 0, fRowBytes = 0;
      int fHyLevel = 0;
      // The firmware does not tell the panel's refresh rate and this driver does not read the display engine, so the
@@ -180,17 +184,34 @@
          uint64_t now = mach_absolute_time();
 +#ifdef NM_VIRTIO
 +        if(me->ownsClock){
++            __atomic_add_fetch(&vblSeq,1,__ATOMIC_SEQ_CST);
++            __atomic_store_n(&vblNominal,(SInt64)clockMicro(me->fVblNext),__ATOMIC_RELAXED);
 +            const uint64_t late=fired>me->fVblNext ? fired-me->fVblNext : 0;
 +            const uint64_t stats=(uint64_t(hooked)<<48)|(clockField(late)<<32)|
 +                (clockField(begin-fired)<<16)|clockField(now-begin);
-+            __atomic_add_fetch(&vblSeq,1,__ATOMIC_SEQ_CST);
 +            __atomic_store_n(&vblStamp,(SInt64)clockMicro(begin),__ATOMIC_RELAXED);
 +            __atomic_store_n(&vblStats,(SInt64)stats,__ATOMIC_RELAXED);
 +            __atomic_add_fetch(&vblSeq,1,__ATOMIC_SEQ_CST);
 +        }
 +#endif
          me->fVblNext = (me->fVblNext && me->fVblNext + period > now) ? me->fVblNext + period : now + period;
-         thread_call_enter_delayed(me->fVblTimer, me->fVblNext);
+-        thread_call_enter_delayed(me->fVblTimer, me->fVblNext);
++        // Keep the nominal epoch independent of the advance. Do not insert
++        // extra VBLs or spin. After a stall leave at least half a period.
++        uint64_t deadline = me->fVblNext;
++#ifdef NM_VIRTIO
++        const int lead = me->ownsClock ? __atomic_load_n(&vblLeadUs, __ATOMIC_RELAXED) : 0;
++        if (lead == 600 || lead == 1200) {
++            uint64_t advance = 0;
++            nanoseconds_to_absolutetime((uint64_t)lead * 1000, &advance);
++            if (deadline - now <= advance + period / 2) {
++                me->fVblNext = now + period;
++                deadline = me->fVblNext;
++            }
++            deadline -= advance;
++        }
++#endif
++        thread_call_enter_delayed(me->fVblTimer, deadline);
      }
      void armVbl() {
          if (!fVblTimer) fVblTimer = thread_call_allocate(vblFire, this);
@@ -219,7 +240,7 @@
      IOService *probe(IOService *provider, SInt32 *score) override;
      bool start(IOService *provider) override;
      void stop(IOService *provider) override;
-@@ -139,7 +187,7 @@
+@@ -139,7 +207,7 @@
          d.horizontalSyncConfig = 1;
          d.verticalSyncConfig = small ? 1 : 0;
          d.pixelClock = d.minPixelClock = d.maxPixelClock =
@@ -228,7 +249,7 @@
          info->flags = kIODetailedTimingValid;
  #endif
          return kIOReturnSuccess;
-@@ -347,13 +395,13 @@
+@@ -347,13 +415,13 @@
      }
      fPhys = fOutput.address();
      setProperty(NMV_PROPERTY, kOSBooleanTrue);
@@ -245,7 +266,7 @@
      setProperty("NVRMTiming", (void *)words, sizeof words);
  #else
      pci->setMemoryEnable(true);
-@@ -380,6 +428,14 @@
+@@ -380,6 +448,16 @@
      GFBLOG("hybrid: provider NMGopFB %ux%u pitch %u level %d (CPU-mapped scanout, no VRAM)", fWidth, fHeight, fRowBytes, fHyLevel);
      setProperty("NMGopFBHybridLevel", (unsigned long long)fHyLevel, 32);
      setProperty("built-in", kOSBooleanTrue);
@@ -254,18 +275,22 @@
 +        sysctl_register_oid(&sysctl__debug_nmclock_vbl);
 +        sysctl_register_oid(&sysctl__debug_nmclock_cost);
 +        sysctl_register_oid(&sysctl__debug_nmclock_seq);
++        sysctl_register_oid(&sysctl__debug_nmclock_nominal);
++        sysctl_register_oid(&sysctl__debug_nmclock_lead_us);
 +        ownsClock=true;
 +    }
 +#endif
      armVbl();
      registerPowerDriver(this, kPowerStates, 2);
      GFBLOG("built-in panel published (%ux%u)", fWidth, fHeight);
-@@ -391,6 +447,13 @@
+@@ -391,6 +469,15 @@
      fStopping = true;
      if (fVblTimer) { thread_call_cancel(fVblTimer); while (!thread_call_free(fVblTimer)) { thread_call_cancel(fVblTimer); IOSleep(5); } fVblTimer = nullptr; }
  #ifdef NM_VIRTIO
 +    if(ownsClock){
 +        sysctl_unregister_oid(&sysctl__debug_nmclock_seq);
++        sysctl_unregister_oid(&sysctl__debug_nmclock_nominal);
++        sysctl_unregister_oid(&sysctl__debug_nmclock_lead_us);
 +        sysctl_unregister_oid(&sysctl__debug_nmclock_cost);
 +        sysctl_unregister_oid(&sysctl__debug_nmclock_vbl);
 +        ownsClock=false;
@@ -274,7 +299,7 @@
      fOutput.stop();
      OSSafeReleaseNULL(fTransport);
  #endif
-@@ -409,7 +472,12 @@
+@@ -409,7 +496,12 @@
      if (mode != 1 || !info) return kIOReturnBadArgument;
      bzero(info, sizeof(*info));
      info->maxDepthIndex = 0; info->nominalWidth = fWidth; info->nominalHeight = fHeight;
