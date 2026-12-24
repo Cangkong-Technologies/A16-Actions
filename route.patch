@@ -1,0 +1,212 @@
+--- a/VirtioGPU/src/NMScanout.hpp
++++ b/VirtioGPU/src/NMScanout.hpp
+@@ -7,6 +7,8 @@
+ #include "ring115.h"
+ #endif
+ 
++static int nmRoute=0,nmUntil=0;
++static long long nmDirect=0,nmSkipped=0,nmHost=0,nmCopies=0,nmCopyUs=0;
+ class NMScanout {
+     VirtioGPUDevice device;
+     IOBufferMemoryDescriptor *screen = nullptr, *backing = nullptr;
+@@ -55,18 +57,92 @@
+     IOBufferMemoryDescriptor *mirror=nullptr;
+     IOLock *eventLock=nullptr;
+     uint64_t serial=0;
++    // Only the existing privileged reader can activate the bounded route.
++    IOBufferMemoryDescriptor *table=nullptr,*borrowed=nullptr;
++    uint64_t heartbeat=0, reserved=0;
++    int route(uint64_t now) const {
++        int m=__atomic_load_n(&nmRoute,__ATOMIC_RELAXED);
++        int until=__atomic_load_n(&nmUntil,__ATOMIC_RELAXED);
++        uint64_t sec=now/1000000;
++        if(!mirror || !heartbeat || now-heartbeat>=1000000 || until<=0 ||
++           (uint64_t)until<=sec || (uint64_t)until>sec+30)return 0;
++        return (m==1 || m==2)?m:0;
++    }
++    // Retain the prepared descriptor across an in-flight copy, even on close.
++    bool reserve(const unsigned long long **out) {
++        if(!table || transferring || borrowed)return false;
++        auto *r=static_cast<NMRing *>(mirror->getBytesNoCopy());
++        const uint64_t n=serial+1;
++        const unsigned k=n&3;
++        if((__atomic_load_n(&r->latest,__ATOMIC_ACQUIRE)&3)==k)return false;
++        uint32_t empty=0;
++        if(!__atomic_compare_exchange_n(&r->pins[k],&empty,0x80000000u,false,
++                                         __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return false;
++        __atomic_store_n(&r->version[k],2*n-1,__ATOMIC_SEQ_CST);
++        borrowed=mirror; borrowed->retain(); reserved=n;
++        *out=static_cast<const unsigned long long *>(table->getBytesNoCopy())+k*(NM_BYTES/4096);
++        return true;
++    }
++    void finishDirect(bool publishFrame,bool timeout) {
++        auto *r=static_cast<NMRing *>(borrowed->getBytesNoCopy());
++        const unsigned k=reserved&3;
++        if(timeout){
++            // Keep the writer bit and descriptor reference until reboot.
++            if(mirror==borrowed){mirror=nullptr;eventLock=nullptr;}
++            if(table){table->release();table=nullptr;}
++            borrowed=nullptr;
++            return;
++        }
++        bool valid=publishFrame && mirror==borrowed;
++        __atomic_store_n(&r->version[k],valid?2*reserved:0,__ATOMIC_RELEASE);
++        __atomic_store_n(&r->pins[k],0,__ATOMIC_RELEASE);
++        if(valid){
++            serial=reserved;
++            __atomic_store_n(&r->latest,serial,__ATOMIC_RELEASE);
++            IOLockLock(eventLock);
++            IOLockWakeup(eventLock,r,false);
++            IOLockUnlock(eventLock);
++            __atomic_add_fetch(&nmDirect,1,__ATOMIC_RELAXED);
++        }
++        if(borrowed!=mirror){
++            borrowed->complete();
++            table->release();table=nullptr;
++        }
++        borrowed->release();borrowed=nullptr;
++    }
++    static IOBufferMemoryDescriptor *dmaTable(IOBufferMemoryDescriptor *m) {
++        auto *t=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,kIODirectionInOut,
++            4*(NM_BYTES/4096)*sizeof(unsigned long long),4096);
++        if(!t)return nullptr;
++        if(!t->getBytesNoCopy() || m->prepare()!=kIOReturnSuccess){t->release();return nullptr;}
++        auto *p=static_cast<unsigned long long *>(t->getBytesNoCopy());
++        static_assert(__builtin_offsetof(NMRing,pixels)==4096,"ring alignment");
++        for(unsigned i=0;i<4*(NM_BYTES/4096);i++){
++            IOByteCount len=0;
++            auto addr=m->getPhysicalSegment(4096ull*(1+i),&len,kIOMemoryMapperNone);
++            if(!addr || (addr&4095) || len<4096){
++                m->complete();t->release();return nullptr;
++            }
++            p[i]=addr;
++        }
++        return t;
++    }
++
+ public:
+     bool subscribe(IOBufferMemoryDescriptor *m,IOLock *event) {
+         if(!lock || !event)return false;
+         IOLockLock(lock);
+-        bool ok=work && !failed && !mirror && bytes==NM_BYTES;
+-        if(ok){ mirror=m;eventLock=event; }
++        bool ok=work && !failed && !mirror && !borrowed && bytes==NM_BYTES;
++        if(ok){ mirror=m;eventLock=event;table=dmaTable(m);heartbeat=0; }
+         IOLockUnlock(lock);
+         return ok;
+     }
+     void unsubscribe(IOBufferMemoryDescriptor *m) {
+         IOLockLock(lock);
+-        if(mirror==m){mirror=nullptr;eventLock=nullptr;}
++        if(mirror==m){
++            mirror=nullptr;eventLock=nullptr;
++            if(table && !borrowed){m->complete();table->release();table=nullptr;}
++        }
+         IOLockUnlock(lock);
+     }
+ private:
+@@ -112,6 +188,8 @@
+         const bool overlap=seq && s->slots==2;
+ #ifndef NMV_HOST_TEST
+         auto *dest=s->mirror;
++        bool bypass=seq && s->route(t);
++        if(!bypass && seq)s->heartbeat=t;
+         if(dest)dest->retain();
+ #endif
+         if (overlap) {
+@@ -123,7 +201,10 @@
+ #ifndef NMV_HOST_TEST
+         if(dest){
+             auto *ring=static_cast<NMRing *>(dest->getBytesNoCopy());
++            auto began=us();
+             nm_send(ring,static_cast<char *>(s->backing->getBytesNoCopy())+offset,++s->serial);
++            __atomic_add_fetch(&nmCopyUs,(long long)(us()-began),__ATOMIC_RELAXED);
++            __atomic_add_fetch(&nmCopies,1,__ATOMIC_RELAXED);
+             // Pair the wake with the reader's locked sequence check.
+             // Serialise against unsubscribe, even for overlapped transfers.
+             if(overlap)IOLockLock(s->lock);
+@@ -135,6 +216,16 @@
+             if(overlap)IOLockUnlock(s->lock);
+             dest->release();
+         }
++#endif
++#ifndef NMV_HOST_TEST
++        if(bypass){
++            if(overlap)IOLockLock(s->lock);
++            s->transferring=false;s->captured=seq;s->shown=seq;
++            __atomic_add_fetch(&nmSkipped,1,__ATOMIC_RELAXED);
++            IOLockUnlock(s->lock);
++            return;
++        }
++        __atomic_add_fetch(&nmHost,1,__ATOMIC_RELAXED);
+ #endif
+         bool sent=s->device.transferToHost(1, s->width, s->height,offset);
+         const auto transferWait=s->device.waitSample();
+@@ -229,6 +320,9 @@
+             dmaStart=us();
+             if (transferring) ++overlaps;
+             *out=pages[writeSlot];
++#ifndef NMV_HOST_TEST
++            if(route(dmaStart)==2)reserve(out);
++#endif
+             *count=bytes/4096;
+         } else ++busy;
+         IOLockUnlock(lock);
+@@ -241,6 +335,13 @@
+         writing=false;
+         if (timedOut) { failed=true; quarantined=true; }
+         bool ok=work && !failed;
++#ifndef NMV_HOST_TEST
++        if(borrowed){
++            finishDirect(ok && presentFrame,timedOut);
++            IOLockUnlock(lock);
++            return ok;
++        }
++#endif
+         if (ok && presentFrame) {
+             uint64_t elapsed=us()-dmaStart;
+             dmaUs+=elapsed;
+--- a/NullMoth/kexts/NMGopFB/gopfb.cpp
++++ b/NullMoth/kexts/NMGopFB/gopfb.cpp
+@@ -46,6 +46,13 @@
+ #include <mach/mach_time.h>
+ // Absolute timestamps share the same monotonic clock as the accelerator.
+ static SInt64 vblStamp, vblSeq, vblStats;
++SYSCTL_INT(_debug, OID_AUTO, nmroute_mode, CTLFLAG_RW|CTLFLAG_LOCKED, &nmRoute, 0, "0 regular 1 mirror 2 direct");
++SYSCTL_INT(_debug, OID_AUTO, nmroute_until, CTLFLAG_RW|CTLFLAG_LOCKED, &nmUntil, 0, "expiry in monotonic seconds within 30s");
++SYSCTL_QUAD(_debug, OID_AUTO, nmroute_direct, CTLFLAG_RD|CTLFLAG_LOCKED, &nmDirect, "direct publications");
++SYSCTL_QUAD(_debug, OID_AUTO, nmroute_skip, CTLFLAG_RD|CTLFLAG_LOCKED, &nmSkipped, "host bypasses with mirror");
++SYSCTL_QUAD(_debug, OID_AUTO, nmroute_host, CTLFLAG_RD|CTLFLAG_LOCKED, &nmHost, "host transfers");
++SYSCTL_QUAD(_debug, OID_AUTO, nmroute_copies, CTLFLAG_RD|CTLFLAG_LOCKED, &nmCopies, "mirror attempts");
++SYSCTL_QUAD(_debug, OID_AUTO, nmroute_copyus, CTLFLAG_RD|CTLFLAG_LOCKED, &nmCopyUs, "mirror microseconds");
+ static int vblClaim;
+ static int vblLeadUs;
+ static SInt64 vblNominal;
+@@ -455,6 +462,13 @@
+         sysctl_register_oid(&sysctl__debug_nmclock_seq);
+         sysctl_register_oid(&sysctl__debug_nmclock_nominal);
+         sysctl_register_oid(&sysctl__debug_nmclock_lead_us);
++        sysctl_register_oid(&sysctl__debug_nmroute_copyus);
++        sysctl_register_oid(&sysctl__debug_nmroute_copies);
++        sysctl_register_oid(&sysctl__debug_nmroute_host);
++        sysctl_register_oid(&sysctl__debug_nmroute_skip);
++        sysctl_register_oid(&sysctl__debug_nmroute_direct);
++        sysctl_register_oid(&sysctl__debug_nmroute_until);
++        sysctl_register_oid(&sysctl__debug_nmroute_mode);
+         ownsClock=true;
+     }
+ #endif
+@@ -473,6 +487,13 @@
+         sysctl_unregister_oid(&sysctl__debug_nmclock_seq);
+         sysctl_unregister_oid(&sysctl__debug_nmclock_nominal);
+         sysctl_unregister_oid(&sysctl__debug_nmclock_lead_us);
++        sysctl_unregister_oid(&sysctl__debug_nmroute_copyus);
++        sysctl_unregister_oid(&sysctl__debug_nmroute_copies);
++        sysctl_unregister_oid(&sysctl__debug_nmroute_host);
++        sysctl_unregister_oid(&sysctl__debug_nmroute_skip);
++        sysctl_unregister_oid(&sysctl__debug_nmroute_direct);
++        sysctl_unregister_oid(&sysctl__debug_nmroute_until);
++        sysctl_unregister_oid(&sysctl__debug_nmroute_mode);
+         sysctl_unregister_oid(&sysctl__debug_nmclock_cost);
+         sysctl_unregister_oid(&sysctl__debug_nmclock_vbl);
+         ownsClock=false;

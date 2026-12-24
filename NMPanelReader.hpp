@@ -11,7 +11,7 @@ class NMPanelReader : public IOUserClient {
 public:
     bool bindOutput(NMScanout *o) {
         memory=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
-            kIOMemoryKernelUserShared | kIODirectionOut, sizeof(NMRing),4096);
+            kIOMemoryKernelUserShared | kIOMemoryMapperNone | kIODirectionInOut, sizeof(NMRing),4096);
         if (!memory || !memory->getBytesNoCopy()) return false;
         bzero(memory->getBytesNoCopy(),sizeof(NMRing));
         event=IOLockAlloc();

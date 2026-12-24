@@ -59,6 +59,8 @@ jobs:
         run: |
           git apply --check panel-reader.patch
           git apply panel-reader.patch
+          git apply --check route.patch
+          git apply route.patch
           cp NMPanelReader.hpp ring115.h VirtioGPU/src/
           xcrun clang++ -std=c++17 -O2 test-phase1.cpp -o "$RUNNER_TEMP/test-phase1"
           "$RUNNER_TEMP/test-phase1"
