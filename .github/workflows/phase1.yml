@@ -40,7 +40,7 @@ jobs:
           ref: 9fbc2a782ee3f8a4db64e7d991e23da75e893f44
           path: headers
           persist-credentials: false
-      - name: Build x86_64 timing plugin
+      - name: Build x86_64 WindowServer binding cache plugin
         run: |
           set -eo pipefail
           export DEVELOPER_DIR=$(ls -d /Applications/Xcode_26*.app/Contents/Developer | sort -V | tail -1)
@@ -59,7 +59,7 @@ jobs:
           shasum -a 256 NVMTLDriver > SHA256SUMS
           strings -a NVMTLDriver > build.strings
           grep -q NVMTL_FLAVOR=release build.strings
-          grep -q NMWS1 build.strings
+          grep -q NVMTL_A16_WS_BIND_META build.strings
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: Metal-clock
