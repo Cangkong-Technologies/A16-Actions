@@ -10,10 +10,11 @@
  #import "NVMTLLibraryLoad.h"
 --- a/plugin/NVMTLObjects.h
 +++ b/plugin/NVMTLObjects.h
-@@ -141,6 +141,7 @@
+@@ -141,6 +141,8 @@
    unsigned _nEncSealed;
    CFTimeInterval _gpuStart, _gpuEnd;
    CFTimeInterval _legacyKernelStart, _legacyKernelEnd;
++  uint64_t _nmDraw[5]; BOOL _nmSample;
 +  uint64_t _nmQ, _nmCap, _nmCB, _nmRender, _nmCommit, _nmLock, _nmSeal;
    uint64_t _cbtSeq, _cbtCreate, _cbtCommit, _cbtWait0; unsigned _cbtND; char _cbtK[40];   // NVMTL_CB_TIME (dev)
    nvmtl_gpu_interval _gpuTiming; BOOL _gpuTimingSeen, _gpuTimingInvalid;
@@ -42,7 +43,41 @@
  #import <objc/message.h>
  static int nvmtl_trace_on(void);
  // NVMTL_CB_TIME=1 (dev builds): one line per command buffer with its host and GPU timeline, so an app's idle GPU time can
-@@ -7551,6 +7566,7 @@
+@@ -4140,6 +4155,8 @@
+     if (_ampWhy) { static int said; if (said++ < 8) nvlog("encoder: vertex amplification view mappings not carried: %s - amplified draws are refused", _ampWhy); }
+ }
+ - (BOOL)nvmtlBindSamplerPipeline {
++    const BOOL sampleBind = _cb && _cb->_nmSample;
++    const uint64_t nb0=sampleBind?mach_absolute_time():0;
+     if (!_ps) return NO;
+     if (_ps->_p.view_mask) {   // an amplified pipeline: the encoder must have asked for the views it renders
+         const char *why = _ampWhy ?: nvmtl_mv_draw_refusal(_ps->_p.view_mask, _ampCount ? _ampCount : 1u);
+@@ -4149,6 +4166,7 @@
+       const int hzr = nvmtl_hz_draw(&_cb->_c);   // 1: restart behind a barrier; 2: a restart storm, keep a render pass
+       if (hzr == 1) [self nvmtlHzRestart:NO]; else if (hzr == 2) [self nvmtlHzRestart:YES];
+       if (hzr && !_begun) return NO; }
++    const uint64_t nb1=sampleBind?mach_absolute_time():0;
+     NVMTLRenderPipelineState *selected=_ps;
+     if (_vertexSamplers.count || _fragmentSamplers.count) {
+         selected=[self nvmtlSamplerPipeline];
+@@ -4157,9 +4175,16 @@
+     if(!_cb->_resources)_cb->_resources=[NVMTLResSet new];[_cb->_resources addObject:selected];
+     if (selected->_p.fetch_copy && _begun && ![self nvmtlFetchCopy:&selected->_p]) return NO;
+     nvmtl_vk_cmd_bind_pipeline(&_cb->_c,&selected->_p);
++    const uint64_t nb2=sampleBind?mach_absolute_time():0;
+     nvmtl_bind_embedded(_cb, NVMTL_SET_VERTEX,   (NVMTLFunction *)_ps->_descriptor.vertexFunction,   _vbufAt, _vbufOff);
+     nvmtl_bind_embedded(_cb, NVMTL_SET_FRAGMENT, (NVMTLFunction *)_ps->_descriptor.fragmentFunction, _fbufAt, _fbufOff);
++    const uint64_t nb3=sampleBind?mach_absolute_time():0;
+     nvmtl_vk_cmd_bind_set(&_cb->_c,&selected->_p);
++    if (sampleBind) {
++        const uint64_t nb4=mach_absolute_time();
++        const uint64_t delta[5]={1,nb1-nb0,nb2-nb1,nb3-nb2,nb4-nb3};
++        for(unsigned k=0;k<5;k++) __atomic_fetch_add(&_cb->_nmDraw[k],delta[k],__ATOMIC_RELAXED);
++    }
+     return YES;
+ }
+ - (BOOL)nvmtlSamplePositionError:(NSString *)message {
+@@ -7551,6 +7576,7 @@
      return p;
  }
  - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
@@ -50,7 +85,7 @@
      nvmtl_g79_flush(self);
      NVMTLRenderCommandEncoder *e = [NVMTLRenderCommandEncoder new];
      _nEnc++;
-@@ -7876,10 +7892,12 @@
+@@ -7876,10 +7902,12 @@
  - (void)dealloc { nvmtl_vk_queue_destroy(&_q); }
  - (id<MTLCommandBuffer>)commandBuffer {
      dispatch_semaphore_t cap = nil;
@@ -63,17 +98,18 @@
      NVMTLCommandBuffer *cb = [NVMTLCommandBuffer new];
      if (!cb) { if (cap) dispatch_semaphore_signal(cap); return nil; }
      cb->_queue = self; cb->_capacityHeld = cap != nil;
-@@ -7897,6 +7915,7 @@
+@@ -7897,6 +7925,8 @@
          nvlog("queue: command buffer begin FAILED in %s - the caller gets nil", getprogname());
          return nil;
      }
-+    if(qStart){ cb->_nmQ=qStart; cb->_nmCap=qCap; cb->_nmCB=nmWSNow(); }
++    if(qStart){ cb->_nmSample=((qStart ^ (qStart>>9)) & 3u)==0;
++        cb->_nmQ=qStart; cb->_nmCap=qCap; cb->_nmCB=nmWSNow(); }
      return cb;
  }
  - (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences { return [self commandBuffer]; }
 --- a/plugin/NVMTLEventSync.m
 +++ b/plugin/NVMTLEventSync.m
-@@ -225,11 +225,22 @@
+@@ -225,11 +225,29 @@
          }
          holds->dirtied = dirtied;
      }
@@ -92,11 +128,18 @@
 +        dispatch_once(&once, ^{ log=os_log_create("org.nullmoth.panelclock","timing"); });
 +        os_log_info(log,"NMWS1 %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}lu",
 +            cb->_nmQ,cb->_nmCap,cb->_nmCB,cb->_nmRender,cb->_nmCommit,cb->_nmLock,cb->_nmSeal,dirty,marking,marked,(unsigned long)ids.count);
++        if (cb->_nmSample) {
++            uint64_t totals[5];
++            for(unsigned k=0;k<5;k++) totals[k]=__atomic_load_n(&cb->_nmDraw[k],__ATOMIC_RELAXED);
++            // Raw Mach ticks on x86_64. Counts cover successful binds only.
++            os_log_info(log,"NMBIND1 %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu",
++                cb->_nmQ,marking,totals[0],totals[1],totals[2],totals[3],totals[4]);
++        }
 +    }
  }
  // The GPU has finished part index of cb. Without the early ordering, returns every texture of the part for nvmtlSurfaceOut
  // and keeps the marks until the end of the command buffer (nvmtl_ws_mark_ready), as before. With it, returns nothing:
-@@ -815,8 +826,10 @@
+@@ -815,8 +833,10 @@
      return YES;
  }
  - (void)nvmtlSubmitWithEvents {
@@ -107,7 +150,7 @@
          [self nvmtlReserveQueue];
          _committed = YES; _commitMarking = YES;
          if (!__atomic_load_n(&_rep, __ATOMIC_ACQUIRE)) __atomic_store_n(&_rep, nvmtl_ep_enter(), __ATOMIC_RELEASE);
-@@ -826,6 +839,7 @@
+@@ -826,6 +846,7 @@
      // the commit's kernel marks can wait for the accelerator lock, so they go in outside the class lock (see
      // nvmtl_ws_mark_pending). This command buffer is committed and holds its queue reservation, but nothing submits it
      // (_commitMarking stops the submit-ahead pass) or completes it (it is not pending yet) before its marks are in.
