@@ -1,3 +1,13 @@
+--- a/plugin/NVMTLDevice.m
++++ b/plugin/NVMTLDevice.m
+@@ -233,6 +233,7 @@
+ @end
+ @protocol MTLDeviceSPI <NSObject> @end
+ @interface NVMTLDevice : MTLIOAccelDevice <MTLDevice, MTLDeviceSPI>
++@property (readonly) BOOL supportsPlacementSparse;
+ @end
+ #import "NVMTLObjects.h"
+ #import "NVMTLLibraryLoad.h"
 --- a/plugin/NVMTLObjects.h
 +++ b/plugin/NVMTLObjects.h
 @@ -70,7 +70,11 @@
