@@ -8,13 +8,129 @@
  @end
  #import "NVMTLObjects.h"
  #import "NVMTLLibraryLoad.h"
+--- a/plugin/NVMTLEmbedded.m
++++ b/plugin/NVMTLEmbedded.m
+@@ -281,15 +281,43 @@
+         nvmtl_vk_bind_storage_view(&cb->_c, set, slot, NULL);
+     }
+ }
+-void nvmtl_bind_embedded(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn, NVMTLBuffer *__strong const *bufAt, const NSUInteger *offAt)
+-{
+-    if (!cb || !fn) return;
+-    NSArray<NSArray *> *statics = nvmtl_static_samplers_on() ? nvmtl_static_samplers(fn) : nil;
+-    NSArray<NVMTLEmbeddedPlan *> *embedded = nvmtl_embedded_plan(fn);
+-    // give the app back any sampler slot an earlier shader parked its own sampler in and this one leaves alone
++// WindowServer crossover experiment. Only immutable per-function
++// metadata is reused; parked sampler restoration always runs.
++static uint32_t nm_ws_sampler_mask(NSArray<NSArray *> *statics, NSArray<NVMTLEmbeddedPlan *> *embedded) {
+     uint32_t keep = 0;
+     for (NSArray *pair in statics) { uint32_t i = [pair[0] unsignedIntValue]; if (i < 32) keep |= 1u << i; }
+     for (NVMTLEmbeddedPlan *plan in embedded) if (plan->wantSampler && plan->slot < 32) keep |= 1u << plan->slot;
++    return keep;
++}
++void nvmtl_bind_embedded(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn, NVMTLBuffer *__strong const *bufAt, const NSUInteger *offAt)
++{
++    if (!cb || !fn) return;
++    NSArray<NSArray *> *statics;
++    NSArray<NVMTLEmbeddedPlan *> *embedded;
++    uint32_t keep;
++    if (!cb->_nmMeta) {
++        statics = nvmtl_static_samplers_on() ? nvmtl_static_samplers(fn) : nil;
++        embedded = nvmtl_embedded_plan(fn);
++        keep = nm_ws_sampler_mask(statics, embedded);
++    } else {
++        if (!__atomic_load_n(&fn->_nmWSReady, __ATOMIC_ACQUIRE)) {
++            // Run the original lazy builders outside the publication lock.
++            NSArray *st = nvmtl_static_samplers_on() ? nvmtl_static_samplers(fn) : nil;
++            NSArray *pl = nvmtl_embedded_plan(fn);
++            uint32_t mask = nm_ws_sampler_mask(st, pl);
++            @synchronized (fn) {
++                if (!__atomic_load_n(&fn->_nmWSReady, __ATOMIC_RELAXED)) {
++                    fn->_nmWSStatic = st;
++                    fn->_nmWSPlan = pl;
++                    fn->_nmWSKeep = mask;
++                    __atomic_store_n(&fn->_nmWSReady, 1u, __ATOMIC_RELEASE);
++                }
++            }
++        }
++        statics = fn->_nmWSStatic;
++        embedded = fn->_nmWSPlan;
++        keep = fn->_nmWSKeep;
++    }
+     nvmtl_vk_parked_samplers_keep(&cb->_c, set, keep);
+     for (NSArray *pair in statics) {
+         NVMTLSamplerState *s = pair[1];
+--- a/plugin/NVMTLEventSync.m
++++ b/plugin/NVMTLEventSync.m
+@@ -225,11 +225,29 @@
+         }
+         holds->dirtied = dirtied;
+     }
++    uint64_t dirty=cb->_nmQ?nmWSNow():0, marking=0, marked=0;
+     @synchronized (nvmtl_ws_lock()) {
+         if (!nvmtl_ws_pending_holds) nvmtl_ws_pending_holds = [NSCountedSet new];
++        if(dirty) marking=nmWSNow();
+         for (NSNumber *n in ids) { [nvmtl_ws_pending_holds addObject:n]; nvmtl_ws_mark(n.unsignedIntValue, YES); }
++        if(dirty) marked=nmWSNow();
+     }
+     objc_setAssociatedObject(cb, nvmtl_ws_marks_key, holds, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++    // No IOSurface IDs, content, pointer values, application names or labels.
++    if(marked){
++        static os_log_t log;
++        static dispatch_once_t once;
++        dispatch_once(&once, ^{ log=os_log_create("org.nullmoth.panelclock","timing"); });
++        os_log_info(log,"NMWS1 %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}lu",
++            cb->_nmQ,cb->_nmCap,cb->_nmCB,cb->_nmRender,cb->_nmCommit,cb->_nmLock,cb->_nmSeal,dirty,marking,marked,(unsigned long)ids.count);
++        if (cb->_nmSample) {
++            uint64_t totals[5];
++            for(unsigned k=0;k<5;k++) totals[k]=__atomic_load_n(&cb->_nmDraw[k],__ATOMIC_RELAXED);
++            // Raw Mach ticks on x86_64. Counts cover successful binds only.
++            os_log_info(log,"NMBIND2 %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu",
++                (unsigned long long)cb->_nmMeta,cb->_nmQ,marking,totals[0],totals[1],totals[2],totals[3],totals[4]);
++        }
++    }
+ }
+ // The GPU has finished part index of cb. Without the early ordering, returns every texture of the part for nvmtlSurfaceOut
+ // and keeps the marks until the end of the command buffer (nvmtl_ws_mark_ready), as before. With it, returns nothing:
+@@ -815,8 +833,10 @@
+     return YES;
+ }
+ - (void)nvmtlSubmitWithEvents {
++    const uint64_t entry=_nmQ?nmWSNow():0;
+     @synchronized ([NVMTLCommandBuffer class]) {
+         if (_committed) return;
++        if (entry) { _nmCommit=entry; _nmLock=nmWSNow(); }
+         [self nvmtlReserveQueue];
+         _committed = YES; _commitMarking = YES;
+         if (!__atomic_load_n(&_rep, __ATOMIC_ACQUIRE)) __atomic_store_n(&_rep, nvmtl_ep_enter(), __ATOMIC_RELEASE);
+@@ -826,6 +846,7 @@
+     // the commit's kernel marks can wait for the accelerator lock, so they go in outside the class lock (see
+     // nvmtl_ws_mark_pending). This command buffer is committed and holds its queue reservation, but nothing submits it
+     // (_commitMarking stops the submit-ahead pass) or completes it (it is not pending yet) before its marks are in.
++    if(entry) _nmSeal=nmWSNow();
+     nvmtl_ws_mark_pending(self);
+     @synchronized ([NVMTLCommandBuffer class]) {
+         _commitMarking = NO;
 --- a/plugin/NVMTLObjects.h
 +++ b/plugin/NVMTLObjects.h
-@@ -141,6 +141,8 @@
+@@ -70,7 +70,11 @@
+ @end
+ @interface NVMTLFunction : NSObject <MTLFunction> { @public NSData *_spirv; NSString *_fname; NSString *_stage; NSString *_air; NSDictionary *_fc; NSArray *_embedded; unsigned char _bcHash[32]; BOOL _bcHashed;
+   NSDictionary *_refl; NSDictionary *_airNames; NSArray *_arguments;
+-  id _lib; id _fcv; NSString *_specName; BOOL _needsLink; } @end
++  id _lib; id _fcv; NSString *_specName; BOOL _needsLink;
++  // Published once per function. Never contains live argument-buffer slots.
++  NSArray *_nmWSStatic, *_nmWSPlan;
++  uint32_t _nmWSKeep, _nmWSReady;
++} @end
+ NSDictionary *nvmtl_function_reflection(NVMTLFunction *function);
+ NSDictionary *nvmtl_air_names(NVMTLFunction *function);
+ uint64_t nvmtl_resid_for_texture(id t);
+@@ -141,6 +145,8 @@
    unsigned _nEncSealed;
    CFTimeInterval _gpuStart, _gpuEnd;
    CFTimeInterval _legacyKernelStart, _legacyKernelEnd;
-+  uint64_t _nmDraw[5]; BOOL _nmSample;
++  uint64_t _nmDraw[5]; BOOL _nmSample, _nmMeta;
 +  uint64_t _nmQ, _nmCap, _nmCB, _nmRender, _nmCommit, _nmLock, _nmSeal;
    uint64_t _cbtSeq, _cbtCreate, _cbtCommit, _cbtWait0; unsigned _cbtND; char _cbtK[40];   // NVMTL_CB_TIME (dev)
    nvmtl_gpu_interval _gpuTiming; BOOL _gpuTimingSeen, _gpuTimingInvalid;
@@ -98,63 +214,16 @@
      NVMTLCommandBuffer *cb = [NVMTLCommandBuffer new];
      if (!cb) { if (cap) dispatch_semaphore_signal(cap); return nil; }
      cb->_queue = self; cb->_capacityHeld = cap != nil;
-@@ -7897,6 +7925,8 @@
+@@ -7897,6 +7925,12 @@
          nvlog("queue: command buffer begin FAILED in %s - the caller gets nil", getprogname());
          return nil;
      }
 +    if(qStart){ cb->_nmSample=((qStart ^ (qStart>>9)) & 3u)==0;
++        // Diagnostic ABBA crossover on the monotonic microsecond clock.
++        // Only WindowServer receives a nonzero qStart. Freeze per command buffer.
++        unsigned block = (unsigned)((qStart / 1000000ULL) % 4);
++        cb->_nmMeta = (block == 1 || block == 2);
 +        cb->_nmQ=qStart; cb->_nmCap=qCap; cb->_nmCB=nmWSNow(); }
      return cb;
  }
  - (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences { return [self commandBuffer]; }
---- a/plugin/NVMTLEventSync.m
-+++ b/plugin/NVMTLEventSync.m
-@@ -225,11 +225,29 @@
-         }
-         holds->dirtied = dirtied;
-     }
-+    uint64_t dirty=cb->_nmQ?nmWSNow():0, marking=0, marked=0;
-     @synchronized (nvmtl_ws_lock()) {
-         if (!nvmtl_ws_pending_holds) nvmtl_ws_pending_holds = [NSCountedSet new];
-+        if(dirty) marking=nmWSNow();
-         for (NSNumber *n in ids) { [nvmtl_ws_pending_holds addObject:n]; nvmtl_ws_mark(n.unsignedIntValue, YES); }
-+        if(dirty) marked=nmWSNow();
-     }
-     objc_setAssociatedObject(cb, nvmtl_ws_marks_key, holds, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-+    // No IOSurface IDs, content, pointer values, application names or labels.
-+    if(marked){
-+        static os_log_t log;
-+        static dispatch_once_t once;
-+        dispatch_once(&once, ^{ log=os_log_create("org.nullmoth.panelclock","timing"); });
-+        os_log_info(log,"NMWS1 %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}lu",
-+            cb->_nmQ,cb->_nmCap,cb->_nmCB,cb->_nmRender,cb->_nmCommit,cb->_nmLock,cb->_nmSeal,dirty,marking,marked,(unsigned long)ids.count);
-+        if (cb->_nmSample) {
-+            uint64_t totals[5];
-+            for(unsigned k=0;k<5;k++) totals[k]=__atomic_load_n(&cb->_nmDraw[k],__ATOMIC_RELAXED);
-+            // Raw Mach ticks on x86_64. Counts cover successful binds only.
-+            os_log_info(log,"NMBIND1 %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu",
-+                cb->_nmQ,marking,totals[0],totals[1],totals[2],totals[3],totals[4]);
-+        }
-+    }
- }
- // The GPU has finished part index of cb. Without the early ordering, returns every texture of the part for nvmtlSurfaceOut
- // and keeps the marks until the end of the command buffer (nvmtl_ws_mark_ready), as before. With it, returns nothing:
-@@ -815,8 +833,10 @@
-     return YES;
- }
- - (void)nvmtlSubmitWithEvents {
-+    const uint64_t entry=_nmQ?nmWSNow():0;
-     @synchronized ([NVMTLCommandBuffer class]) {
-         if (_committed) return;
-+        if (entry) { _nmCommit=entry; _nmLock=nmWSNow(); }
-         [self nvmtlReserveQueue];
-         _committed = YES; _commitMarking = YES;
-         if (!__atomic_load_n(&_rep, __ATOMIC_ACQUIRE)) __atomic_store_n(&_rep, nvmtl_ep_enter(), __ATOMIC_RELEASE);
-@@ -826,6 +846,7 @@
-     // the commit's kernel marks can wait for the accelerator lock, so they go in outside the class lock (see
-     // nvmtl_ws_mark_pending). This command buffer is committed and holds its queue reservation, but nothing submits it
-     // (_commitMarking stops the submit-ahead pass) or completes it (it is not pending yet) before its marks are in.
-+    if(entry) _nmSeal=nmWSNow();
-     nvmtl_ws_mark_pending(self);
-     @synchronized ([NVMTLCommandBuffer class]) {
-         _commitMarking = NO;
