@@ -4,7 +4,7 @@
  #include "ring115.h"
  #endif
  
-+static int nmRoute=0,nmUntil=0;
++static int nmRoute=0,nmUntil=0,nmPool=0;
 +static long long nmDirect=0,nmSkipped=0,nmHost=0,nmCopies=0,nmCopyUs=0;
  class NMScanout {
      VirtioGPUDevice device;
@@ -168,10 +168,11 @@
              dmaUs+=elapsed;
 --- a/NullMoth/kexts/NMGopFB/gopfb.cpp
 +++ b/NullMoth/kexts/NMGopFB/gopfb.cpp
-@@ -46,6 +46,13 @@
+@@ -46,6 +46,14 @@
  #include <mach/mach_time.h>
  // Absolute timestamps share the same monotonic clock as the accelerator.
  static SInt64 vblStamp, vblSeq, vblStats;
++SYSCTL_INT(_debug, OID_AUTO, nmroute_pool, CTLFLAG_RW|CTLFLAG_LOCKED, &nmPool, 0, "1 request contiguous ring on next privileged reader open");
 +SYSCTL_INT(_debug, OID_AUTO, nmroute_mode, CTLFLAG_RW|CTLFLAG_LOCKED, &nmRoute, 0, "0 regular 1 mirror 2 direct");
 +SYSCTL_INT(_debug, OID_AUTO, nmroute_until, CTLFLAG_RW|CTLFLAG_LOCKED, &nmUntil, 0, "expiry in monotonic seconds within 30s");
 +SYSCTL_QUAD(_debug, OID_AUTO, nmroute_direct, CTLFLAG_RD|CTLFLAG_LOCKED, &nmDirect, "direct publications");
@@ -182,7 +183,7 @@
  static int vblClaim;
  static int vblLeadUs;
  static SInt64 vblNominal;
-@@ -455,6 +462,13 @@
+@@ -455,6 +463,14 @@
          sysctl_register_oid(&sysctl__debug_nmclock_seq);
          sysctl_register_oid(&sysctl__debug_nmclock_nominal);
          sysctl_register_oid(&sysctl__debug_nmclock_lead_us);
@@ -192,11 +193,12 @@
 +        sysctl_register_oid(&sysctl__debug_nmroute_skip);
 +        sysctl_register_oid(&sysctl__debug_nmroute_direct);
 +        sysctl_register_oid(&sysctl__debug_nmroute_until);
++        sysctl_register_oid(&sysctl__debug_nmroute_pool);
 +        sysctl_register_oid(&sysctl__debug_nmroute_mode);
          ownsClock=true;
      }
  #endif
-@@ -473,6 +487,13 @@
+@@ -473,6 +489,14 @@
          sysctl_unregister_oid(&sysctl__debug_nmclock_seq);
          sysctl_unregister_oid(&sysctl__debug_nmclock_nominal);
          sysctl_unregister_oid(&sysctl__debug_nmclock_lead_us);
@@ -206,6 +208,7 @@
 +        sysctl_unregister_oid(&sysctl__debug_nmroute_skip);
 +        sysctl_unregister_oid(&sysctl__debug_nmroute_direct);
 +        sysctl_unregister_oid(&sysctl__debug_nmroute_until);
++        sysctl_unregister_oid(&sysctl__debug_nmroute_pool);
 +        sysctl_unregister_oid(&sysctl__debug_nmroute_mode);
          sysctl_unregister_oid(&sysctl__debug_nmclock_cost);
          sysctl_unregister_oid(&sysctl__debug_nmclock_vbl);

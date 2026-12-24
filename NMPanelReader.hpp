@@ -10,7 +10,20 @@ class NMPanelReader : public IOUserClient {
     NMScanout *output = nullptr;
 public:
     bool bindOutput(NMScanout *o) {
-        memory=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+        // At privileged open only. Never change the live mapping or its ABI.
+        if (__atomic_load_n(&nmPool,__ATOMIC_RELAXED)==1) {
+            memory=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+                kIOMemoryPhysicallyContiguous | kIOMemoryKernelUserShared |
+                kIOMemoryMapperNone | kIODirectionInOut, sizeof(NMRing),4096);
+            if(memory){
+                IOByteCount bytes=0;
+                auto pa=memory->getPhysicalSegment(0,&bytes,kIOMemoryMapperNone);
+                if(!pa || (pa&4095) || bytes<sizeof(NMRing) || !memory->getBytesNoCopy()){
+                    memory->release();memory=nullptr;
+                }
+            }
+        }
+        if (!memory) memory=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
             kIOMemoryKernelUserShared | kIOMemoryMapperNone | kIODirectionInOut, sizeof(NMRing),4096);
         if (!memory || !memory->getBytesNoCopy()) return false;
         bzero(memory->getBytesNoCopy(),sizeof(NMRing));
