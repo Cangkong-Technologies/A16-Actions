@@ -9,13 +9,86 @@
  class NMScanout {
      VirtioGPUDevice device;
      IOBufferMemoryDescriptor *screen = nullptr, *backing = nullptr;
-@@ -55,18 +57,92 @@
+@@ -55,18 +57,165 @@
      IOBufferMemoryDescriptor *mirror=nullptr;
      IOLock *eventLock=nullptr;
      uint64_t serial=0;
 +    // Only the existing privileged reader can activate the bounded route.
 +    IOBufferMemoryDescriptor *table=nullptr,*borrowed=nullptr;
 +    uint64_t heartbeat=0, reserved=0;
++    // Dedicated, non-hotpluggable ivshmem-plain. Upper 32 MiB only.
++    // Never accept offsets, control messages or addresses from the shared area.
++    static constexpr unsigned sharedPageBytes=4*(NM_BYTES/4096)*sizeof(unsigned long long);
++    static constexpr unsigned half=32u<<20;
++    static_assert(4096+4*NM_BYTES<=half && NM_BYTES%4096==0,"frame layout");
++    IOPCIDevice *sharedPCI=nullptr;
++    IOMemoryMap *sharedMap=nullptr;
++    unsigned long long *sharedPages=nullptr;
++    volatile uint64_t *header=nullptr;
++    uint64_t sharedNumber=0;
++    bool sharedBusy=false;
++    void setupShared(){
++        auto *it=IORegistryIterator::iterateOver(gIOServicePlane,kIORegistryIterateRecursively);
++        if(!it)return;
++        IOPCIDevice *p=nullptr;
++        while(IORegistryEntry *e=it->getNextObject()){
++            auto *x=OSDynamicCast(IOPCIDevice,e);
++            if(!x || x->configRead16(0)!=0x1af4 || x->configRead16(2)!=0x1110 ||
++               x->getDeviceNumber()!=0x14 || x->getFunctionNumber()!=0)continue;
++            if(p){p->release();p=nullptr;break;}
++            p=x;p->retain();
++        }
++        it->release();
++        if(!p)return;
++        if(!p->open(owner)){p->release();return;}
++        auto *bar=p->getDeviceMemoryWithRegister(0x18);
++        uint64_t pa=bar ? bar->getPhysicalAddress() : 0;
++        if(pa && !(pa%(2*half)) && pa<=(1ull<<46)-2*half && bar->getLength()==2*half){
++            p->setMemoryEnable(true);
++            auto *m=p->mapDeviceMemoryWithRegister(0x18,kIOMapInhibitCache);
++            if(m && m->getLength()==2*half && m->getVirtualAddress()){
++                sharedPages=static_cast<unsigned long long *>(IOMalloc(sharedPageBytes));
++                if(sharedPages){
++                    for(unsigned i=0;i<4*(NM_BYTES/4096);++i)
++                        sharedPages[i]=pa+half+4096ull*(1+i);
++                    header=reinterpret_cast<volatile uint64_t *>(m->getVirtualAddress()+half);
++                    sharedPCI=p;sharedMap=m;
++                    return;
++                }
++            }
++            if(m)m->release();
++        }
++        p->close(owner);p->release();
++    }
++    bool sharedActive(uint64_t now) const {
++        int until=__atomic_load_n(&nmUntil,__ATOMIC_RELAXED);
++        uint64_t sec=now/1000000;
++        return sharedMap && !mirror && !borrowed && until>0 && (uint64_t)until>sec &&
++               (uint64_t)until<=sec+30 && __atomic_load_n(&nmRoute,__ATOMIC_RELAXED)==3;
++    }
++    void beginShared(const unsigned long long **out){
++        sharedBusy=true;
++        uint64_t n=++sharedNumber;
++        unsigned k=n&3;
++        header[8+k*8]=2*n-1;
++        OSSynchronizeIO();
++        *out=sharedPages+k*(NM_BYTES/4096);
++    }
++    void finishShared(bool valid){
++        sharedBusy=false;
++        uint64_t n=sharedNumber;
++        unsigned k=n&3;
++        if(!valid){header[8+k*8]=0;OSSynchronizeIO();return;}
++        header[9+k*8]=dmaStart;
++        header[10+k*8]=us();
++        OSSynchronizeIO();
++        header[8+k*8]=2*n;
++        OSSynchronizeIO();
++        header[0]=n;
++        OSSynchronizeIO();
++        __atomic_add_fetch(&nmDirect,1,__ATOMIC_RELAXED);
++    }
++
 +    int route(uint64_t now) const {
 +        int m=__atomic_load_n(&nmRoute,__ATOMIC_RELAXED);
 +        int until=__atomic_load_n(&nmUntil,__ATOMIC_RELAXED);
@@ -105,7 +178,7 @@
          IOLockUnlock(lock);
      }
  private:
-@@ -112,6 +188,8 @@
+@@ -112,6 +261,8 @@
          const bool overlap=seq && s->slots==2;
  #ifndef NMV_HOST_TEST
          auto *dest=s->mirror;
@@ -114,7 +187,7 @@
          if(dest)dest->retain();
  #endif
          if (overlap) {
-@@ -123,7 +201,10 @@
+@@ -123,7 +274,10 @@
  #ifndef NMV_HOST_TEST
          if(dest){
              auto *ring=static_cast<NMRing *>(dest->getBytesNoCopy());
@@ -125,7 +198,7 @@
              // Pair the wake with the reader's locked sequence check.
              // Serialise against unsubscribe, even for overlapped transfers.
              if(overlap)IOLockLock(s->lock);
-@@ -135,6 +216,16 @@
+@@ -135,6 +289,16 @@
              if(overlap)IOLockUnlock(s->lock);
              dest->release();
          }
@@ -142,21 +215,38 @@
  #endif
          bool sent=s->device.transferToHost(1, s->width, s->height,offset);
          const auto transferWait=s->device.waitSample();
-@@ -229,6 +320,9 @@
+@@ -214,6 +378,10 @@
+         if (!addr || (addr&4095) || (bytes&4095) || bytes/4096>sizeof(pages[0])/sizeof(pages[0][0])) return false;
+         for (unsigned j=0;j<slots;j++)
+             for (unsigned i=0;i<bytes/4096;i++) pages[j][i]=addr+j*bytes+4096ull*i;
++#ifndef NMV_HOST_TEST
++        if(bytes==NM_BYTES) setupShared();
++        owner->setProperty("NMSharedPanelReady",sharedMap ? kOSBooleanTrue : kOSBooleanFalse);
++#endif
+         owner->setProperty("NMVirtioSlots",slots,32);
+         return device.init(pci) && device.getNumScanouts() &&
+             device.createResource2D(1, VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM, w, h) &&
+@@ -229,6 +397,10 @@
              dmaStart=us();
              if (transferring) ++overlaps;
              *out=pages[writeSlot];
 +#ifndef NMV_HOST_TEST
-+            if(route(dmaStart)==2)reserve(out);
++            if(sharedActive(dmaStart))beginShared(out);
++            else if(route(dmaStart)==2)reserve(out);
 +#endif
              *count=bytes/4096;
          } else ++busy;
          IOLockUnlock(lock);
-@@ -241,6 +335,13 @@
+@@ -241,6 +413,18 @@
          writing=false;
          if (timedOut) { failed=true; quarantined=true; }
          bool ok=work && !failed;
 +#ifndef NMV_HOST_TEST
++        if(sharedBusy){
++            finishShared(ok && presentFrame);
++            IOLockUnlock(lock);
++            return ok;
++        }
 +        if(borrowed){
 +            finishDirect(ok && presentFrame,timedOut);
 +            IOLockUnlock(lock);
@@ -166,6 +256,20 @@
          if (ok && presentFrame) {
              uint64_t elapsed=us()-dmaStart;
              dmaUs+=elapsed;
+@@ -273,6 +457,13 @@
+             thread_call_cancel(old);
+             while (!thread_call_free(old)) { thread_call_cancel(old); IOSleep(5); }
+         }
++#ifndef NMV_HOST_TEST
++        if(!quarantined && sharedMap){
++            sharedMap->release();sharedMap=nullptr;
++            sharedPCI->close(owner);sharedPCI->release();sharedPCI=nullptr;
++            IOFree(sharedPages,sharedPageBytes);sharedPages=nullptr;
++        }
++#endif
+         device.free();
+         if (lock) IOLockLock(lock);
+         // On CE timeout the GPU might still write, so never recycle those pages.
 --- a/NullMoth/kexts/NMGopFB/gopfb.cpp
 +++ b/NullMoth/kexts/NMGopFB/gopfb.cpp
 @@ -46,6 +46,14 @@
@@ -173,7 +277,7 @@
  // Absolute timestamps share the same monotonic clock as the accelerator.
  static SInt64 vblStamp, vblSeq, vblStats;
 +SYSCTL_INT(_debug, OID_AUTO, nmroute_pool, CTLFLAG_RW|CTLFLAG_LOCKED, &nmPool, 0, "1 request contiguous ring on next privileged reader open");
-+SYSCTL_INT(_debug, OID_AUTO, nmroute_mode, CTLFLAG_RW|CTLFLAG_LOCKED, &nmRoute, 0, "0 regular 1 mirror 2 direct");
++SYSCTL_INT(_debug, OID_AUTO, nmroute_mode, CTLFLAG_RW|CTLFLAG_LOCKED, &nmRoute, 0, "0 regular 1 mirror 2 direct 3 shared DMA");
 +SYSCTL_INT(_debug, OID_AUTO, nmroute_until, CTLFLAG_RW|CTLFLAG_LOCKED, &nmUntil, 0, "expiry in monotonic seconds within 30s");
 +SYSCTL_QUAD(_debug, OID_AUTO, nmroute_direct, CTLFLAG_RD|CTLFLAG_LOCKED, &nmDirect, "direct publications");
 +SYSCTL_QUAD(_debug, OID_AUTO, nmroute_skip, CTLFLAG_RD|CTLFLAG_LOCKED, &nmSkipped, "host bypasses with mirror");
