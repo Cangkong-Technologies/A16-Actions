@@ -260,8 +260,8 @@ index c60ab9f..af489d2 100644
 +#endif
      if (!pci) return false;
 +#ifdef NM_VIRTIO
-+    int small = 0;
-+    PE_parse_boot_argn("nmv1080", &small, sizeof small);
++    // Fixed 1080p scanout for the dedicated 60 Hz build.
++    const int small = 1;
 +    fWidth = small ? 1920 : 2560; fHeight = small ? 1080 : 1440; fRowBytes = 4 * fWidth;
 +    fVblTimer = thread_call_allocate(vblFire, this);
 +    if (!fVblTimer) { OSSafeReleaseNULL(fTransport); return false; }

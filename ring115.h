@@ -1,5 +1,5 @@
 // Single publisher. A reader discards a copy if its generation changes.
-#define NM_BYTES (2560u*1440u*4u)
+#define NM_BYTES (1920u*1080u*4u)
 struct NMRing {
     uint64_t latest, version[4];
     uint32_t pins[4];
