@@ -23,6 +23,284 @@
  NSDictionary *nvmtl_function_reflection(NVMTLFunction *function);
  NSDictionary *nvmtl_air_names(NVMTLFunction *function);
  uint64_t nvmtl_resid_for_texture(id t);
+@@ -141,6 +145,9 @@
+   unsigned _nEncSealed;
+   CFTimeInterval _gpuStart, _gpuEnd;
+   CFTimeInterval _legacyKernelStart, _legacyKernelEnd;
++  uint64_t _nmQ, _nmCap, _nmCB, _nmRender, _nmCommit, _nmLock, _nmSeal;
++  uint64_t _nmDirty, _nmMark, _nmMarked, _nmSurfaces, _nmDraw[13];
++  BOOL _nmRepeat, _nmSample;
+   uint64_t _cbtSeq, _cbtCreate, _cbtCommit, _cbtWait0; unsigned _cbtND; char _cbtK[40];   // NVMTL_CB_TIME (dev)
+   nvmtl_gpu_interval _gpuTiming; BOOL _gpuTimingSeen, _gpuTimingInvalid;
+   NSMutableArray *_parts, *_scheduledHandlers;
+@@ -232,6 +239,10 @@
+   uint32_t _load; BOOL _hasVP, _hasSC; float _vp[6]; uint32_t _sc[4];
+   NSMutableDictionary *_vertexSamplers, *_fragmentSamplers;
+   NSData *_pixelSamplerKey; // sampler specialization depends on values, not the draw or pipeline
++  // Owned only by this render encoder. Never cache live slots or buffers.
++  NVMTLRenderPipelineState *_nmStageFor;
++  NVMTLFunction *_nmVF, *_nmFF;
++  unsigned _nmEmptyMask;
+   NSMutableArray *_pixelSamplerKeys; // at most eight recent value snapshots, owned by this encoder
+   NVMTLRenderPipelineState *_svFor; NSData *_svKey; id _svSel; // the last sampler-variant choice of this encoder (NVMTL_NO_SV_MEMO)
+   // the buffer and offset bound at each vertex/fragment index, read by embedded argument binding; plain arrays because
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -16,6 +16,66 @@
+ 
+ #import "NVMTLObjects.h"
+ #import <objc/runtime.h>
++#import <os/log.h>
++#import <mach/mach_time.h>
++// x86_64-only target. The same monotonic microsecond clock as the display marks.
++static inline uint64_t nmA16Now(void) { return mach_absolute_time() / 1000ULL; }
++typedef struct { unsigned sample; BOOL timing, repeat, abba; } NMA16Options;
++static inline NMA16Options nmA16Options(void) {
++    static NMA16Options knobs;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        const char *name = getprogname();
++        if (!name || strcmp(name, "WindowServer")) return;
++        const char *phase = getenv("NVMTL_A16_WS_PHASES");
++        const char *mode = getenv("NVMTL_A16_WS_REPEAT");
++        const char *meta = getenv("NVMTL_A16_WS_BIND_META");
++        if (phase && !strcmp(phase, "1")) knobs.sample = 1;
++        if (phase && !strcmp(phase, "8")) knobs.sample = 8;
++        knobs.timing = knobs.sample || (phase && !strcmp(phase, "clock"));
++        if (meta && !strcmp(meta, "1") && mode) {
++            knobs.repeat = !strcmp(mode, "1");
++            knobs.abba = knobs.timing && !strcmp(mode, "abba");
++        }
++    });
++    return knobs;
++}
++static inline BOOL nmA16Empty(NVMTLFunction *fn) {
++    // The binding metadata was published with release semantics by the
++    // existing immutable-function cache. nil has different restore semantics.
++    return fn && __atomic_load_n(&fn->_nmWSReady, __ATOMIC_ACQUIRE) &&
++        !fn->_nmWSKeep && !fn->_nmWSStatic.count && !fn->_nmWSPlan.count;
++}
++static inline void nmA16Tail(NVMTLCommandBuffer *cb, uint64_t begin) {
++    const uint64_t elapsed = mach_absolute_time() - begin;
++    __atomic_fetch_add(&cb->_nmDraw[8], 1, __ATOMIC_RELAXED);
++    __atomic_fetch_add(&cb->_nmDraw[9], elapsed, __ATOMIC_RELAXED);
++}
++typedef struct { uint64_t *dst, begin; BOOL skipped; } NMA16PSOClock;
++static inline void nmA16FinishPSO(NMA16PSOClock *s) {
++    if (!s->dst) return;
++    const uint64_t elapsed = mach_absolute_time() - s->begin;
++    __atomic_fetch_add(&s->dst[0], 1, __ATOMIC_RELAXED);
++    __atomic_fetch_add(&s->dst[1], elapsed, __ATOMIC_RELAXED);
++    if (s->skipped) __atomic_fetch_add(&s->dst[2], 1, __ATOMIC_RELAXED);
++}
++static void nmA16Emit(NVMTLCommandBuffer *cb, uint64_t end) {
++    static os_log_t log;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{ log = os_log_create("org.nullmoth.panelclock", "timing"); });
++    if (!os_log_type_enabled(log, OS_LOG_TYPE_INFO)) return;
++    // No content, object addresses, IOSurface IDs, labels, or client data.
++    os_log_info(log, "NMA16Q %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}u %{public}u",
++        cb->_nmQ, cb->_nmCap, cb->_nmCB, __atomic_load_n(&cb->_nmRender, __ATOMIC_RELAXED),
++        cb->_nmCommit, cb->_nmLock, cb->_nmSeal, cb->_nmDirty, cb->_nmMark, cb->_nmMarked,
++        end, cb->_nmSurfaces, (unsigned)cb->_nmRepeat, (unsigned)cb->_nmSample);
++    if (cb->_nmSample) {
++        uint64_t d[13];
++        for (unsigned i = 0; i < 13; ++i) d[i] = __atomic_load_n(&cb->_nmDraw[i], __ATOMIC_RELAXED);
++        os_log_info(log, "NMA16B %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu %{public}llu",
++            cb->_nmQ, cb->_nmMark, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11], d[12]);
++    }
++}
+ #import <objc/message.h>
+ static int nvmtl_trace_on(void);
+ // NVMTL_CB_TIME=1 (dev builds): one line per command buffer with its host and GPU timeline, so an app's idle GPU time can
+@@ -4141,6 +4201,8 @@
+ }
+ - (BOOL)nvmtlBindSamplerPipeline {
+     if (!_ps) return NO;
++    const BOOL nmSample = _cb && _cb->_nmSample;
++    const uint64_t nb0 = nmSample ? mach_absolute_time() : 0;
+     if (_ps->_p.view_mask) {   // an amplified pipeline: the encoder must have asked for the views it renders
+         const char *why = _ampWhy ?: nvmtl_mv_draw_refusal(_ps->_p.view_mask, _ampCount ? _ampCount : 1u);
+         if (why) { static int said; if (said++ < 16) nvlog("encoder: amplified draw REFUSED (pipeline views 0x%x, encoder count %u): %s", _ps->_p.view_mask, _ampCount, why); return NO; }
+@@ -4149,6 +4211,7 @@
+       const int hzr = nvmtl_hz_draw(&_cb->_c);   // 1: restart behind a barrier; 2: a restart storm, keep a render pass
+       if (hzr == 1) [self nvmtlHzRestart:NO]; else if (hzr == 2) [self nvmtlHzRestart:YES];
+       if (hzr && !_begun) return NO; }
++    const uint64_t nb1 = nmSample ? mach_absolute_time() : 0;
+     NVMTLRenderPipelineState *selected=_ps;
+     if (_vertexSamplers.count || _fragmentSamplers.count) {
+         selected=[self nvmtlSamplerPipeline];
+@@ -4157,9 +4220,39 @@
+     if(!_cb->_resources)_cb->_resources=[NVMTLResSet new];[_cb->_resources addObject:selected];
+     if (selected->_p.fetch_copy && _begun && ![self nvmtlFetchCopy:&selected->_p]) return NO;
+     nvmtl_vk_cmd_bind_pipeline(&_cb->_c,&selected->_p);
+-    nvmtl_bind_embedded(_cb, NVMTL_SET_VERTEX,   (NVMTLFunction *)_ps->_descriptor.vertexFunction,   _vbufAt, _vbufOff);
+-    nvmtl_bind_embedded(_cb, NVMTL_SET_FRAGMENT, (NVMTLFunction *)_ps->_descriptor.fragmentFunction, _fbufAt, _fbufOff);
++    const uint64_t nb2 = nmSample ? mach_absolute_time() : 0;
++    // The private descriptor was copied once at pipeline creation. Only the
++    // same original pipeline on this encoder can reuse its function references.
++    const BOOL useStages = _cb->_nmRepeat && selected == _ps;
++    const BOOL sameStages = useStages && _nmStageFor == _ps;
++    if (useStages && !sameStages) {
++        _nmStageFor = _ps;
++        _nmVF = (NVMTLFunction *)_ps->_descriptor.vertexFunction;
++        _nmFF = (NVMTLFunction *)_ps->_descriptor.fragmentFunction;
++        _nmEmptyMask = 0;
++    } else if (!useStages && _nmStageFor) {
++        _nmStageFor = nil; _nmVF = nil; _nmFF = nil; _nmEmptyMask = 0;
++    }
++    const unsigned skip = sameStages ? _nmEmptyMask : 0;
++    // Even when there is no embedded work, an earlier sampler can still need
++    // restoration. Nonempty plans always resolve the current argument bytes.
++    if (skip & 1u) nvmtl_vk_parked_samplers_keep(&_cb->_c, NVMTL_SET_VERTEX, 0);
++    else nvmtl_bind_embedded(_cb, NVMTL_SET_VERTEX,
++        useStages ? _nmVF : (NVMTLFunction *)_ps->_descriptor.vertexFunction, _vbufAt, _vbufOff);
++    const uint64_t nb3 = nmSample ? mach_absolute_time() : 0;
++    if (skip & 2u) nvmtl_vk_parked_samplers_keep(&_cb->_c, NVMTL_SET_FRAGMENT, 0);
++    else nvmtl_bind_embedded(_cb, NVMTL_SET_FRAGMENT,
++        useStages ? _nmFF : (NVMTLFunction *)_ps->_descriptor.fragmentFunction, _fbufAt, _fbufOff);
++    if (useStages && !sameStages)
++        _nmEmptyMask = (nmA16Empty(_nmVF) ? 1u : 0) | (nmA16Empty(_nmFF) ? 2u : 0);
++    const uint64_t nb4 = nmSample ? mach_absolute_time() : 0;
+     nvmtl_vk_cmd_bind_set(&_cb->_c,&selected->_p);
++    if (nmSample) {
++        const uint64_t nb5 = mach_absolute_time();
++        const uint64_t dt[8] = {1, nb1-nb0, nb2-nb1, nb3-nb2, nb4-nb3, nb5-nb4,
++                                (uint64_t)sameStages, (skip & 1u) + ((skip >> 1) & 1u)};
++        for (unsigned i = 0; i < 8; ++i) __atomic_fetch_add(&_cb->_nmDraw[i], dt[i], __ATOMIC_RELAXED);
++    }
+     return YES;
+ }
+ - (BOOL)nvmtlSamplePositionError:(NSString *)message {
+@@ -4371,12 +4464,19 @@
+     }
+ }
+ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)ps {
++    // Keep the sampled counter storage alive until the later scope cleanup.
++    NVMTLCommandBuffer *const nmPSOOwner __attribute__((objc_precise_lifetime)) =
++        _cb && _cb->_nmSample ? _cb : nil;
++    NMA16PSOClock nmPSO __attribute__((cleanup(nmA16FinishPSO))) = {
++        nmPSOOwner ? &nmPSOOwner->_nmDraw[10] : 0,
++        nmPSOOwner ? mach_absolute_time() : 0, NO
++    };
+     ps = (id<MTLRenderPipelineState>)[self nvmtlColourTwinPipeline:(NVMTLRenderPipelineState *)ps];
+     // The same pipeline again inside a begun pass changes nothing: Apple's OpenGL renderer sets it before every draw, so
+     // GL games paid a full bind per draw (the GL-on-Metal per-draw overhead). Not inside an open pass-time pool.
+     static int psoSkip = -1;   // NVMTL_NO_PSO_SKIP=1 (nvrm610.conf) sets the pipeline every time again, to A/B a glitch against the saving
+     if (psoSkip < 0) psoSkip = !nvmtl_switch_is_off(getenv("NVMTL_NO_PSO_SKIP"));
+-    if (nvmtl_pso_skip(psoSkip, (__bridge const void *)ps, (__bridge const void *)_ps, _begun, _cb->_c.pt_open && _cb->_c.pt_pool)) return;
++    if (nvmtl_pso_skip(psoSkip, (__bridge const void *)ps, (__bridge const void *)_ps, _begun, _cb->_c.pt_open && _cb->_c.pt_pool)) { nmPSO.skipped = YES; return; }
+     // NVMTL_DUMP_PSO=<text>: the first encoder that sets a pipeline whose label contains it has the fragment buffers bound
+     // at its end dumped, as NVMTL_DUMP_GROUP does, for apps that label pipelines but push no debug groups (diagnostic)
+     // Only asked for when the switch is set: this runs on every pipeline bind, and an unconditional `ps.label` was a message
+@@ -4592,12 +4692,14 @@
+          instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)baseInstance {
+     if (!_begun) { nvlog("encoder: draw with no pipeline set"); return; }
+     if (![self nvmtlBindSamplerPipeline]) return;
++    const uint64_t nmTail = _cb->_nmSample ? mach_absolute_time() : 0;
+     nvtrace("DRAW type %u | vs %s | fs %s | blend %s", (unsigned)type, _ps ? _ps->_vname.UTF8String : "-", _ps ? _ps->_fname.UTF8String : "-", _ps ? _ps->_blend.UTF8String : "-");
+     if (nvmtl_trace_on()) { char bufs_[600]; nvmtl_vk_trace_buffers(&_cb->_c, bufs_, sizeof bufs_); nvtrace("  BUFS%s", bufs_); }
+     if (nvmtl_vk_cmd_set_topology(&_cb->_c, (unsigned)type)) return;
+     if ([self nvmtlVertexInputs]) return;
+     nvtrace("  direct start %lu count %lu instances %lu", (unsigned long)start, (unsigned long)count, (unsigned long)instances);
+     nvmtl_vk_cmd_draw(&_cb->_c, (uint32_t)start, (uint32_t)count, (uint32_t)instances, (uint32_t)baseInstance);
++    if (nmTail) nmA16Tail(_cb, nmTail);
+ }
+ - (int)nvmtlVertexInputs {
+     if (_ps && _ps->_p.tess) { static int said; if (said++ < 8) nvlog("tess: a primitive draw on a tessellation pipeline (%s) — NOT drawn "
+@@ -4720,6 +4822,7 @@
+ - (void)endEncoding {
+     _cb->_nEnd++;
+     _svFor=nil; _svKey=nil; _svSel=nil;   // nothing of this encoder's sampler choice outlives it
++    _nmStageFor = nil; _nmVF = nil; _nmFF = nil; _nmEmptyMask = 0;
+     if (_dumpPso) { _dumpPso = NO; [self nvmtlDumpBoundFragmentBuffers]; }
+     [self nvmtlCloseVisibility];
+     if (_begun) nvmtl_vk_cmd_end_render(&_cb->_c);
+@@ -5004,6 +5107,7 @@
+     nvmtl_retain_resource(_cb, b);
+     if (nvmtl_hz_mode() && !nvmtl_hz_untracked_buf(b)) nvmtl_hz_declare_buffer(&_cb->_c, &b->_b, 0, 1);
+     if (![self nvmtlBindSamplerPipeline]) return;
++    const uint64_t nmTail = _cb->_nmSample ? mach_absolute_time() : 0;
+     nvtrace("DRAW type %u | vs %s | fs %s | blend %s", (unsigned)type, _ps ? _ps->_vname.UTF8String : "-", _ps ? _ps->_fname.UTF8String : "-", _ps ? _ps->_blend.UTF8String : "-");
+     if (nvmtl_trace_on()) { char bufs_[600]; nvmtl_vk_trace_buffers(&_cb->_c, bufs_, sizeof bufs_); nvtrace("  BUFS%s", bufs_); }
+     if (nvmtl_vk_cmd_set_topology(&_cb->_c, (unsigned)type)) return;
+@@ -5011,6 +5115,7 @@
+     nvtrace("  indexed count %lu u32 %d off %lu instances %lu baseVertex %ld", (unsigned long)count, it == MTLIndexTypeUInt32, (unsigned long)off, (unsigned long)instances, (long)baseVertex);
+     nvmtl_vk_cmd_draw_indexed(&_cb->_c, &b->_b, off, (uint32_t)count, it == MTLIndexTypeUInt32,
+                               (uint32_t)instances, (int32_t)baseVertex, (uint32_t)baseInstance);
++    if (nmTail) nmA16Tail(_cb, nmTail);
+ }
+ - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)it
+                   indexBuffer:(id<MTLBuffer>)ib indexBufferOffset:(NSUInteger)off instanceCount:(NSUInteger)i {
+@@ -5127,11 +5232,13 @@
+     nvmtl_retain_resource(_cb, nb);
+     if (!_begun) { nvlog("drawPrimitives:indirectBuffer: no render pass"); return; }
+     if (![self nvmtlBindSamplerPipeline]) return;
++    const uint64_t nmTail = _cb->_nmSample ? mach_absolute_time() : 0;
+     nvtrace("DRAW type %u | vs %s | fs %s | blend %s", (unsigned)type, _ps ? _ps->_vname.UTF8String : "-", _ps ? _ps->_fname.UTF8String : "-", _ps ? _ps->_blend.UTF8String : "-");
+     if (nvmtl_trace_on()) { char bufs_[600]; nvmtl_vk_trace_buffers(&_cb->_c, bufs_, sizeof bufs_); nvtrace("  BUFS%s", bufs_); }
+     if (nvmtl_vk_cmd_set_topology(&_cb->_c, (unsigned)type)) return;
+     if ([self nvmtlVertexInputs]) return;
+     nvmtl_vk_cmd_draw_indirect(&_cb->_c, &nb->_b, off);
++    if (nmTail) nmA16Tail(_cb, nmTail);
+ }
+ - (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexType:(MTLIndexType)it indexBuffer:(id<MTLBuffer>)idx
+           indexBufferOffset:(NSUInteger)ioff indirectBuffer:(id<MTLBuffer>)buf indirectBufferOffset:(NSUInteger)off {
+@@ -5142,11 +5249,13 @@
+     nvmtl_retain_resource(_cb, nb);
+     if (!_begun) { nvlog("drawIndexedPrimitives:indirectBuffer: no render pass"); return; }
+     if (![self nvmtlBindSamplerPipeline]) return;
++    const uint64_t nmTail = _cb->_nmSample ? mach_absolute_time() : 0;
+     nvtrace("DRAW type %u | vs %s | fs %s | blend %s", (unsigned)type, _ps ? _ps->_vname.UTF8String : "-", _ps ? _ps->_fname.UTF8String : "-", _ps ? _ps->_blend.UTF8String : "-");
+     if (nvmtl_trace_on()) { char bufs_[600]; nvmtl_vk_trace_buffers(&_cb->_c, bufs_, sizeof bufs_); nvtrace("  BUFS%s", bufs_); }
+     if (nvmtl_vk_cmd_set_topology(&_cb->_c, (unsigned)type)) return;
+     if ([self nvmtlVertexInputs]) return;
+     nvmtl_vk_cmd_draw_indexed_indirect(&_cb->_c, &ni->_b, ioff, it == MTLIndexTypeUInt32, &nb->_b, off);
++    if (nmTail) nmA16Tail(_cb, nmTail);
+ }
+ - (void)pushDebugGroup:(NSString *)g {
+     nvtrace("GROUP %s", g.UTF8String ?: "?");
+@@ -7551,6 +7660,10 @@
+     return p;
+ }
+ - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
++    if (_nmQ && !__atomic_load_n(&_nmRender, __ATOMIC_RELAXED)) {
++        uint64_t expected = 0;
++        __atomic_compare_exchange_n(&_nmRender, &expected, nmA16Now(), 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
++    }
+     nvmtl_g79_flush(self);
+     NVMTLRenderCommandEncoder *e = [NVMTLRenderCommandEncoder new];
+     _nEnc++;
+@@ -7876,10 +7989,13 @@
+ - (void)dealloc { nvmtl_vk_queue_destroy(&_q); }
+ - (id<MTLCommandBuffer>)commandBuffer {
+     dispatch_semaphore_t cap = nil;
++    const NMA16Options nmOpt = nmA16Options();
++    const uint64_t nmQ = nmOpt.timing ? nmA16Now() : 0;
+     if (nvmtl_async_commit_on()) {
+         @synchronized ([NVMTLCommandQueue class]) { if (!_capacity) _capacity = dispatch_semaphore_create(_capacityCount ? _capacityCount : 64); cap = _capacity; }
+         dispatch_semaphore_wait(cap, DISPATCH_TIME_FOREVER);
+     }
++    const uint64_t nmCap = nmQ ? nmA16Now() : 0;
+     NVMTLCommandBuffer *cb = [NVMTLCommandBuffer new];
+     if (!cb) { if (cap) dispatch_semaphore_signal(cap); return nil; }
+     cb->_queue = self; cb->_capacityHeld = cap != nil;
+@@ -7896,6 +8012,15 @@
+         // refused" line just above, and for a disabled backend the "disabling backend" line before it.
+         nvlog("queue: command buffer begin FAILED in %s - the caller gets nil", getprogname());
+         return nil;
++    }
++    // Freeze the comparison arm at creation. There is no mid-buffer toggle.
++    cb->_nmRepeat = nmOpt.repeat;
++    if (nmQ) {
++        cb->_nmQ = nmQ; cb->_nmCap = nmCap; cb->_nmCB = nmA16Now();
++        const unsigned block = (unsigned)((nmQ / 1000000ULL) % 4);
++        if (nmOpt.abba) cb->_nmRepeat = block == 1 || block == 2;
++        cb->_nmSample = nmOpt.sample == 1 || (nmOpt.sample == 8 &&
++            ((nmQ ^ (nmQ >> 9) ^ (nmQ >> 18)) & 7ULL) == 0);
+     }
+     return cb;
+ }
 --- a/plugin/NVMTLEmbedded.m
 +++ b/plugin/NVMTLEmbedded.m
 @@ -281,15 +281,54 @@
@@ -86,3 +364,46 @@
      nvmtl_vk_parked_samplers_keep(&cb->_c, set, keep);
      for (NSArray *pair in statics) {
          NVMTLSamplerState *s = pair[1];
+--- a/plugin/NVMTLEventSync.m
++++ b/plugin/NVMTLEventSync.m
+@@ -225,9 +225,12 @@
+         }
+         holds->dirtied = dirtied;
+     }
++    if (cb->_nmQ) { cb->_nmSurfaces = ids.count; cb->_nmDirty = nmA16Now(); }
+     @synchronized (nvmtl_ws_lock()) {
+         if (!nvmtl_ws_pending_holds) nvmtl_ws_pending_holds = [NSCountedSet new];
++        if (cb->_nmQ) cb->_nmMark = nmA16Now();
+         for (NSNumber *n in ids) { [nvmtl_ws_pending_holds addObject:n]; nvmtl_ws_mark(n.unsignedIntValue, YES); }
++        if (cb->_nmQ) cb->_nmMarked = nmA16Now();
+     }
+     objc_setAssociatedObject(cb, nvmtl_ws_marks_key, holds, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ }
+@@ -815,8 +818,10 @@
+     return YES;
+ }
+ - (void)nvmtlSubmitWithEvents {
++    const uint64_t nmEntry = _nmQ ? nmA16Now() : 0;
+     @synchronized ([NVMTLCommandBuffer class]) {
+         if (_committed) return;
++        if (nmEntry) { _nmCommit = nmEntry; _nmLock = nmA16Now(); }
+         [self nvmtlReserveQueue];
+         _committed = YES; _commitMarking = YES;
+         if (!__atomic_load_n(&_rep, __ATOMIC_ACQUIRE)) __atomic_store_n(&_rep, nvmtl_ep_enter(), __ATOMIC_RELEASE);
+@@ -826,6 +831,7 @@
+     // the commit's kernel marks can wait for the accelerator lock, so they go in outside the class lock (see
+     // nvmtl_ws_mark_pending). This command buffer is committed and holds its queue reservation, but nothing submits it
+     // (_commitMarking stops the submit-ahead pass) or completes it (it is not pending yet) before its marks are in.
++    if (nmEntry) _nmSeal = nmA16Now();
+     nvmtl_ws_mark_pending(self);
+     @synchronized ([NVMTLCommandBuffer class]) {
+         _commitMarking = NO;
+@@ -835,6 +841,8 @@
+         [nvmtl_pending_buffers addObject:self];
+         nvmtl_pump_buffers();
+     }
++    // Do not call unified logging under either the surface or command queue lock.
++    if (_nmMarked) nmA16Emit(self, nmA16Now());
+ }
+ @end
+ 
